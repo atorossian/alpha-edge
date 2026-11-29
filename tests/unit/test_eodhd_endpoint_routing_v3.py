@@ -23,9 +23,9 @@ def test_milan_routes_all_endpoints_with_certificate_verification(monkeypatch):
     def get(url, **kwargs):
         calls.append((url, kwargs))
         rows = (
-            [{"date": "2026-11-23", "open": 1, "high": 2, "low": 1,
-              "close": 2, "adjusted_close": 2, "volume": 100}]
-            if "/eod/" in url else []
+            [{"date": "2026-11-23", "open": 1, "high": 2, "low": 1, "close": 2, "adjusted_close": 2, "volume": 100}]
+            if "/eod/" in url
+            else []
         )
         return SimpleNamespace(status_code=200, content=json.dumps(rows).encode())
 
@@ -33,20 +33,20 @@ def test_milan_routes_all_endpoints_with_certificate_verification(monkeypatch):
     payload, stats, provenance = source.acquire_eodhd(record(), "2026-11-24", "test-token")
     assert stats["rows"] == 1
     assert provenance["api_base"] == source.MILAN_API_BASE
-    assert [url for url, _ in calls] == [
-        f"{source.MILAN_API_BASE}/{endpoint}/PRY.MI" for endpoint in source.ENDPOINTS
-    ]
-    assert all(options["verify"] == source.certifi.where() and not options["allow_redirects"]
-               for _, options in calls)
+    assert [url for url, _ in calls] == [f"{source.MILAN_API_BASE}/{endpoint}/PRY.MI" for endpoint in source.ENDPOINTS]
+    assert all(options["verify"] == source.certifi.where() and not options["allow_redirects"] for _, options in calls)
     assert b"test-token" not in payload
     assert source.verify_bundle(payload, record(), "2026-11-24") == stats
 
 
-@pytest.mark.parametrize("symbol,base", [
-    ("AAPL.US", source.MILAN_API_BASE),
-    ("PRY.MI", "https://unapproved.example/api"),
-    ("PRY.MI", "http://cboe.eodhd.com/api"),
-])
+@pytest.mark.parametrize(
+    "symbol,base",
+    [
+        ("AAPL.US", source.MILAN_API_BASE),
+        ("PRY.MI", "https://unapproved.example/api"),
+        ("PRY.MI", "http://cboe.eodhd.com/api"),
+    ],
+)
 def test_unapproved_destination_rejected_before_transport(monkeypatch, symbol, base):
     def fail(*args, **kwargs):
         pytest.fail("Unexpected network call")
@@ -74,9 +74,9 @@ def test_ampersand_symbol_mapping_and_encoded_path(monkeypatch):
     def get(url, **kwargs):
         calls.append((url, kwargs))
         rows = (
-            [{"date": "2026-11-23", "open": 1, "high": 2, "low": 1,
-              "close": 2, "adjusted_close": 2, "volume": 100}]
-            if "/eod/" in url else []
+            [{"date": "2026-11-23", "open": 1, "high": 2, "low": 1, "close": 2, "adjusted_close": 2, "volume": 100}]
+            if "/eod/" in url
+            else []
         )
         return SimpleNamespace(status_code=200, content=json.dumps(rows).encode())
 

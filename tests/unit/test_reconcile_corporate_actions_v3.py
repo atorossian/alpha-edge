@@ -7,17 +7,43 @@ from alpha_edge.market.reconcile_corporate_actions_v3 import investigate, shared
 def fixture(cash=1.0):
     days = pd.bdate_range("2020-01-01", periods=10).strftime("%Y-%m-%d").tolist()
     day = days[5]
-    y = pd.DataFrame({"session_date": days, "open": 50., "high": 51., "low": 49., "close": 50.,
-                      "adj_close": [45.]*5+[45./(1-cash/50)]*5, "stock_splits": [0.]*5+[2.]+[0.]*4,
-                      "dividends": [0.]*5+[cash]+[0.]*4, "currency_original": "USD"})
-    responses = {"eod": [{"date": d, "open": 50*f, "high": 51*f, "low": 49*f, "close": 50*f,
-                          "adjusted_close": a} for d, f, a in zip(days, [2]*5+[1]*5, y.adj_close)],
-                 "splits": [{"date": day, "split": "2/1"}],
-                 "div": [{"date": day, "unadjustedValue": 2*cash, "value": cash, "currency": "USD"}] if cash else []}
-    row = {"date": day, "ratio": 2., "group": "integer_forward", "same_day_dividend": bool(cash),
-           "root_category": "cash_and_share" if cash else "continuity", "continuity": "ambiguous"}
-    event = {"date_status": "exact_date", "value_status": "ratio_match", "yahoo_date": day,
-             "yahoo_value": 2., "eodhd_date": day, "eodhd_value": 2.}
+    y = pd.DataFrame(
+        {
+            "session_date": days,
+            "open": 50.0,
+            "high": 51.0,
+            "low": 49.0,
+            "close": 50.0,
+            "adj_close": [45.0] * 5 + [45.0 / (1 - cash / 50)] * 5,
+            "stock_splits": [0.0] * 5 + [2.0] + [0.0] * 4,
+            "dividends": [0.0] * 5 + [cash] + [0.0] * 4,
+            "currency_original": "USD",
+        }
+    )
+    responses = {
+        "eod": [
+            {"date": d, "open": 50 * f, "high": 51 * f, "low": 49 * f, "close": 50 * f, "adjusted_close": a}
+            for d, f, a in zip(days, [2] * 5 + [1] * 5, y.adj_close)
+        ],
+        "splits": [{"date": day, "split": "2/1"}],
+        "div": [{"date": day, "unadjustedValue": 2 * cash, "value": cash, "currency": "USD"}] if cash else [],
+    }
+    row = {
+        "date": day,
+        "ratio": 2.0,
+        "group": "integer_forward",
+        "same_day_dividend": bool(cash),
+        "root_category": "cash_and_share" if cash else "continuity",
+        "continuity": "ambiguous",
+    }
+    event = {
+        "date_status": "exact_date",
+        "value_status": "ratio_match",
+        "yahoo_date": day,
+        "yahoo_value": 2.0,
+        "eodhd_date": day,
+        "eodhd_value": 2.0,
+    }
     return y, responses, row, event
 
 
@@ -49,7 +75,7 @@ def test_prior_conflict_and_ratio_disagreement_remain_held():
     result = investigate(yy, ee, responses, row, event, [{"comparison": "documented_price_coefficient_other"}])
     assert result["status"] == "prior_factor_requires_review"
     event["value_status"] = "ratio_mismatch"
-    event["eodhd_value"] = 3.
+    event["eodhd_value"] = 3.0
     result = investigate(yy, ee, responses, row, event, [])
     assert result["status"] == "evidence_exhausted"
     assert "yahoo" in result["attempts"][0]["matching_hypotheses"]

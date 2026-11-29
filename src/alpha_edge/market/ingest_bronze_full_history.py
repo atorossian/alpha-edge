@@ -50,6 +50,8 @@ def _provider(record):
 
 def _symbol(record):
     return record.get("provider_symbol", record["yahoo_ticker"])
+
+
 SOURCE_NAMES = (
     "universe.csv",
     "universe_overrides.csv",
@@ -108,7 +110,14 @@ def _get_optional(s3: Any, bucket: str, key: str) -> bytes | None:
 
 def _put_immutable(s3: Any, bucket: str, key: str, payload: bytes, content_type: str) -> None:
     try:
-        put_immutable(s3, bucket, key, payload, content_type=content_type, scope=EODHD_ROOT if key.startswith(EODHD_ROOT + "/") else BRONZE_ROOT)
+        put_immutable(
+            s3,
+            bucket,
+            key,
+            payload,
+            content_type=content_type,
+            scope=EODHD_ROOT if key.startswith(EODHD_ROOT + "/") else BRONZE_ROOT,
+        )
     except LakehouseError as exc:
         raise BronzeIngestError(str(exc)) from exc
 
@@ -759,8 +768,7 @@ def ingest(
 
 
 def verify(
-    s3: Any, bucket: str, *, fingerprint: str, run_id: str,
-    only: list[str] | None = None, provider: str = "yahoo"
+    s3: Any, bucket: str, *, fingerprint: str, run_id: str, only: list[str] | None = None, provider: str = "yahoo"
 ) -> dict:
     """Independent full-byte/Parquet check of every selected S3 asset commit."""
     config_key = f"{_root(provider)}/runs/{run_id}/run.json"
@@ -776,7 +784,9 @@ def verify(
         selected = {s.strip() for s in only}
         wanted = [i for i in wanted if i in selected or current.get(i, {}).get("ticker") in selected]
     if provider == "eodhd":
-        mapped = load_mapping(s3, bucket, [current[i] for i in wanted], config["provider_parameters"]["mapping_version"])
+        mapped = load_mapping(
+            s3, bucket, [current[i] for i in wanted], config["provider_parameters"]["mapping_version"]
+        )
         current = {a["asset_id"]: a for a in mapped}
     stats = {"expected": len(wanted), "committed": 0, "missing": 0, "corrupt": 0}
     errors = []

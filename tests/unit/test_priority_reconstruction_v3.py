@@ -18,7 +18,11 @@ def fixture():
 
 def test_gross_cash_on_existing_normalized_basis():
     raw, e, cal, day = fixture()
-    entry = {"date": day, "route": "issuer_gross_cash_candidate_verify_exact_share_chain", "issuer_gross_cash_candidate": {"gross_old": 2.0}}
+    entry = {
+        "date": day,
+        "route": "issuer_gross_cash_candidate_verify_exact_share_chain",
+        "issuer_gross_cash_candidate": {"gross_old": 2.0},
+    }
     frame, reports = reconstruct(raw, e.to_dict("records"), cal, [entry])
     assert reports[0]["status"] == "gross_cash_candidate"
     assert frame.loc[5, "candidate_cash"] == 1.0
@@ -29,7 +33,11 @@ def test_gross_cash_on_existing_normalized_basis():
 def test_cash_with_inconsistent_share_chain_is_held():
     raw, e, cal, day = fixture()
     raw.loc[5, "stock_splits"] = 3
-    entry = {"date": day, "route": "issuer_gross_cash_candidate_verify_exact_share_chain", "issuer_gross_cash_candidate": {"gross_old": 2.0}}
+    entry = {
+        "date": day,
+        "route": "issuer_gross_cash_candidate_verify_exact_share_chain",
+        "issuer_gross_cash_candidate": {"gross_old": 2.0},
+    }
     frame, reports = reconstruct(raw, e.to_dict("records"), cal, [entry])
     assert reports[0]["status"] == "retained_pending_validation"
     assert frame.loc[5, "candidate_cash"] == 0

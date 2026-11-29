@@ -126,3 +126,21 @@ per-asset checkpoints, the event outcome table, and the final summary. Repeat
 the identical command to resume. Neither Bronze, Silver candidate prices nor
 Gold are changed. Without `--execute`, the audit is read-only and no checkpoints
 are retained.
+
+## Remaining AEA-94 bulk review
+
+The final outstanding population is pinned to 241 events in 166 assets. Run the
+resumable review from the configured AWS environment:
+
+```bash
+poetry run python -m alpha_edge.market.review_remaining_aea94_v3 \
+  --queue-version 23f2692ba04731f2bea0b85b58bcbf0ab6ec9159b91174a2ed4a28597e3bcbaf \
+  --run-id aea94-final-241-review-20261129 --workers 4 --execute
+```
+
+The review reads verified Bronze, the pinned adjusted candidate, and independently
+pinned EODHD observations. It emits per-event diagnostics and proposed patches,
+not a replacement price dataset. Economic and close-only exceptions retain their
+review restrictions. Checkpoints and the final manifest are immutable S3 objects.
+Apply only verified patches to a consolidated candidate, then rerun the financial
+acceptance audit before requesting a merge.

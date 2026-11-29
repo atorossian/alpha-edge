@@ -144,3 +144,16 @@ not a replacement price dataset. Economic and close-only exceptions retain their
 review restrictions. Checkpoints and the final manifest are immutable S3 objects.
 Apply only verified patches to a consolidated candidate, then rerun the financial
 acceptance audit before requesting a merge.
+
+The next executable disposition pass covers the remaining 226 event cases:
+
+```bash
+poetry run python -m alpha_edge.market.resolve_remaining_aea94_v3 \
+  --queue-version 080b46c1f63b3dc0a8597abb1b5e6464d0d3ca25fed2958e3e9ae43ffdb89ac9 \
+  --run-id aea94-final-disposition226-20261129 --workers 4 --execute
+```
+
+The plan uses the latest verified cash overlays. It may publish issuer-supported
+cash changes and explicit event-boundary coverage holds. Unavailable returns
+stay unavailable, and unresolved economic or share-chain cases remain open.
+No production pointer or eligibility flag is activated.

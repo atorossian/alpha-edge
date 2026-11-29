@@ -171,3 +171,15 @@ poetry run python -m alpha_edge.market.finalize_aea94_exceptions_v3 \
 The output is a nonproduction candidate manifest. A documented hold is not
 financial acceptance, and the final consolidated audit must verify every hold,
 the overlay precedence, and continued quarantine before any merge.
+
+Audit the checksum-pinned final index (all 2,028 assets and 3,610 events):
+
+```bash
+poetry run python -m alpha_edge.market.audit_consolidated_aea94_v3 \
+  --plan-version 6d04a858a7072ec7212b269a0c0ea0860186a3ae904cde1c04bcbb37b58e0c0d \
+  --run-id aea94-consolidated-final-audit-20261129 --workers 4 --execute
+```
+
+This verifies the final selected output for each asset against the original
+candidate, pinned source and calendar, arithmetic, and boundary restrictions.
+It writes audit evidence only. A passing audit does not activate production.

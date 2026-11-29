@@ -157,3 +157,17 @@ The plan uses the latest verified cash overlays. It may publish issuer-supported
 cash changes and explicit event-boundary coverage holds. Unavailable returns
 stay unavailable, and unresolved economic or share-chain cases remain open.
 No production pointer or eligibility flag is activated.
+
+The remaining 149-event exception pass attempts the issuer-exact SCCO chain,
+the separately bounded GGBR4.SA price segment, and additional corroboration.
+Unresolved boundaries are explicitly held; missing rows remain missing.
+
+```bash
+poetry run python -m alpha_edge.market.finalize_aea94_exceptions_v3 \
+  --queue-version c14f050501aee9f4325488fde39a080afd91377de2210d6dfbca6f9323edce2d \
+  --run-id aea94-final-exceptions149-20261129 --workers 4 --execute
+```
+
+The output is a nonproduction candidate manifest. A documented hold is not
+financial acceptance, and the final consolidated audit must verify every hold,
+the overlay precedence, and continued quarantine before any merge.

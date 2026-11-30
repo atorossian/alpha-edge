@@ -108,3 +108,17 @@ Source documentation:
 - https://dadosabertos.bcb.gov.br/dataset/1-taxa-de-cambio---livre---dolar-americano-venda---diario
 - https://www.banxico.org.mx/SieAPIRest/swagger/index.html
 - https://www.banxico.org.mx/SieAPIRest/service/v1/token
+
+## USD/MXN market-source backfill
+
+USD-MXN is registered as canonical asset `EQHfe3deccbdb24afee`, with locked
+Yahoo `USDMXN=X` and the EODHD mapping `USDMXN.FOREX`. Publish a new
+five-file source snapshot and a mapping registry containing this entry.
+Ingest only USD-MXN for each market provider, without replacing or activating
+the existing universe or rebuilding other histories. Use the new snapshot
+fingerprint explicitly for these two runs.
+
+The comparative audit accepts `--mxn-yahoo-run` and `--mxn-eodhd-run`
+to read these asset-specific receipts without repinning any other currency.
+Use a new immutable audit run ID. Both quotes express MXN per USD and are
+inverted exactly once for the USD-per-MXN comparison.

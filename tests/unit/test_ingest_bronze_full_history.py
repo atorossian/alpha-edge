@@ -465,8 +465,8 @@ def test_current_universe_acquisition_and_fx_corrections_do_not_change_identity(
     root = Path(__file__).resolve().parents[2] / "data" / "universe"
     sources = {name: bronze._source_records((root / name).read_bytes(), name) for name in bronze.SOURCE_NAMES}
     universe = {row["ticker"]: row for row in sources["universe.csv"]}
-    assert len(sources["universe.csv"]) == 2207
-    assert sum(row["include"] == "1" for row in sources["universe.csv"]) == 2027
+    assert len(sources["universe.csv"]) == 2208
+    assert sum(row["include"] == "1" for row in sources["universe.csv"]) == 2028
     assert sum(row["include"] == "0" for row in sources["universe.csv"]) == 180
     by_id = {row["asset_id"]: row for row in sources["universe.csv"]}
     assert by_id["EQH0816028bb3741194"]["include"] == "0"
@@ -484,7 +484,13 @@ def test_current_universe_acquisition_and_fx_corrections_do_not_change_identity(
     assert universe["BKH"]["include"] == "1"
     assert universe["BKH"]["yahoo_ticker"] == "HZN"
     assert universe["BKH"]["asset_id"] == "EQH3ed12a76f622ff34"
-    expected = {"USD-CNY": ("CNY=X", "CNY"), "USD-BRL": ("BRL=X", "BRL"), "USD-JPY": ("JPY=X", "JPY")}
+    expected = {
+        "USD-CNY": ("CNY=X", "CNY"),
+        "USD-BRL": ("BRL=X", "BRL"),
+        "USD-JPY": ("JPY=X", "JPY"),
+        "USD-MXN": ("USDMXN=X", "MXN"),
+    }
+    assert universe["USD-MXN"]["asset_id"] == "EQHfe3deccbdb24afee"
     overrides = {row["ticker"]: row for row in sources["universe_overrides.csv"]}
     manual = {row["ticker"]: row for row in sources["universe_manual_additions.csv"]}
     for ticker, (symbol, ccy) in expected.items():

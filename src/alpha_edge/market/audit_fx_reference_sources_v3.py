@@ -292,6 +292,8 @@ def audit(
     execute=False,
     bcb_run=None,
     banxico_run=None,
+    mxn_yahoo_run=None,
+    mxn_eodhd_run=None,
 ):
     check_id(run_id)
     fred = read_official(s3, bucket, "fred", fred_run)
@@ -308,6 +310,8 @@ def audit(
     y = market_selection(s3, bucket, "yahoo", yahoo_run)
     aud = market_selection(s3, bucket, "yahoo", aud_yahoo_run)
     e = market_selection(s3, bucket, "eodhd", eodhd_run)
+    mxn_y = market_selection(s3, bucket, "yahoo", mxn_yahoo_run) if mxn_yahoo_run else y
+    mxn_e = market_selection(s3, bucket, "eodhd", mxn_eodhd_run) if mxn_eodhd_run else e
     report = {
         "schema": "alpha_edge_fx_reference_audit_v1",
         "run_id": run_id,
@@ -329,8 +333,10 @@ def audit(
             ec, ec_refs = cross_ecb(usd, local), [usd_ref, local_ref]
             ec_stats = [usd_stats, local_stats]
         direction = "direct" if fr_record["numerator"] == "USD" else "inverse"
-        y_rate, y_ref = read_market(s3, bucket, "yahoo", aud if currency == "AUD" else y, currency)
-        e_rate, e_ref = read_market(s3, bucket, "eodhd", e, currency)
+        yahoo_selection = aud if currency == "AUD" else mxn_y if currency == "MXN" else y
+        eodhd_selection = mxn_e if currency == "MXN" else e
+        y_rate, y_ref = read_market(s3, bucket, "yahoo", yahoo_selection, currency)
+        e_rate, e_ref = read_market(s3, bucket, "eodhd", eodhd_selection, currency)
         if y_ref.get("entity_id") and e_ref.get("entity_id") and y_ref["entity_id"] != e_ref["entity_id"]:
             raise ValueError(f"Canonical market FX identity mismatch for {currency}")
         rates = {"fred": normalized(fr, currency, direction), "ecb": ec, "yahoo": y_rate, "eodhd": e_rate}
@@ -383,6 +389,8 @@ def main():
         parser.add_argument(f"--{name}-run", required=True)
     parser.add_argument("--bcb-run")
     parser.add_argument("--banxico-run")
+    parser.add_argument("--mxn-yahoo-run")
+    parser.add_argument("--mxn-eodhd-run")
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--execute", action="store_true")
     args = parser.parse_args()

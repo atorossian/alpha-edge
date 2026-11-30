@@ -35,3 +35,4 @@ AUD-USD,AUDUSD=X,1,Australian Dollar US Dollar,fx,fx_pair,Forex,
 DRAM,DRAM,1,Roundhill Memory ETF,equity,etf,NASDAQ,
 NLR,NLR,1,VanEck Uranium and Nuclear ETF,equity,etf,NYSE,
 VXU6,VXU6,1,CBOE Volatility Index (VIX) September 2026,derivative,futures,NYMEX,
+USD-MXN,USDMXN=X,1,US Dollar Mexican Peso,fx,fx_pair,Forex,CE6835F6D8F46D1F

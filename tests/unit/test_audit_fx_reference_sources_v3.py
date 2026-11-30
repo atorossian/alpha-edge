@@ -82,14 +82,16 @@ def test_official_ingestion_and_comparison_s3_only(monkeypatch):
             )
             assert report["succeeded"] == 6
 
-        monkeypatch.setattr(audit, "market_selection", lambda *args: None)
+        calls = []
+        monkeypatch.setattr(audit, "market_selection", lambda s3, bucket, provider, run_id: run_id)
+
+        def read_market(s3, bucket, provider, selection, currency):
+            calls.append((provider, selection, currency))
+            return pd.Series(dtype=float, index=pd.DatetimeIndex([], name="date")), {"status": "not_in_pinned_run"}
         monkeypatch.setattr(
             audit,
             "read_market",
-            lambda *args: (
-                pd.Series(dtype=float, index=pd.DatetimeIndex([], name="date")),
-                {"status": "not_in_pinned_run"},
-            ),
+            read_market,
         )
         args = dict(
             fred_run="fred-test",
@@ -98,11 +100,16 @@ def test_official_ingestion_and_comparison_s3_only(monkeypatch):
             aud_yahoo_run="aud-test",
             eodhd_run="eodhd-test",
             run_id="audit-test",
+            mxn_yahoo_run="mxn-yahoo-test",
+            mxn_eodhd_run="mxn-eodhd-test",
         )
         dry = audit.audit(s3, bucket, **args)
         assert s3.list_objects_v2(Bucket=bucket, Prefix=audit.SCOPE)["KeyCount"] == 0
         assert dry["currencies"]["EUR"]["pairs"]["fred_vs_ecb"]["max_abs_pct"] == 0
         assert dry["currencies"]["MXN"]["common_providers"] == ["fred", "ecb"]
+        assert ("yahoo", "mxn-yahoo-test", "MXN") in calls
+        assert ("eodhd", "mxn-eodhd-test", "MXN") in calls
+        assert ("yahoo", "aud-test", "AUD") in calls
         assert dry["currencies"]["MXN"]["pairs"]["fred_vs_yahoo"]["status"] == "unavailable"
         executed = audit.audit(s3, bucket, **args, execute=True)
         frame = verified_frame(s3, bucket, executed["rates"])

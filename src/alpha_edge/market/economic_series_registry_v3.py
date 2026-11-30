@@ -8,7 +8,12 @@ import re
 from alpha_edge.market.lakehouse_v3.storage import ROOT, digest, json_bytes, put_immutable, verified_bytes
 
 REGISTRY_ROOT = f"{ROOT}/config/economic_series_registries/v1"
-PROVIDERS = ("fred", "ecb")
+PROVIDERS = ("fred", "ecb", "bcb", "banxico")
+NATIONAL_PROVIDERS = ("bcb", "banxico")
+NATIONAL_FX = {
+    "bcb": ("1", "BRL", "1994-07-01", "bcb_sgs_ptax_offer_json"),
+    "banxico": ("SF43718", "MXN", "1993-01-01", "banxico_sie_fix_determination_json"),
+}
 SCHEMA = "alpha_edge_economic_series_registry_v1"
 FRED_FX = {
     "EUR": ("DEXUSEU", "USD", "EUR"),
@@ -48,6 +53,20 @@ def default_registry():
                 "source_interface": "ecb_sdmx_csv_latest_vintage",
             }
         )
+    for provider, (series, currency, first_date, interface) in NATIONAL_FX.items():
+        entries.append(
+            {
+                "provider": provider,
+                "series": series,
+                "category": "fx",
+                "frequency": "D",
+                "currency": currency,
+                "numerator": currency,
+                "denominator": "USD",
+                "first_date": first_date,
+                "source_interface": interface,
+            }
+        )
     return {"schema": SCHEMA, "entries": entries}
 
 
@@ -73,6 +92,11 @@ def records(document, provider, category):
             expected = FRED_FX.get(entry["currency"])
             if expected != (series, entry["numerator"], entry["denominator"]):
                 raise ValueError("Invalid FRED FX identity")
+        elif source in NATIONAL_PROVIDERS:
+            expected = NATIONAL_FX[source]
+            actual = (series, entry["currency"], entry["first_date"], entry["source_interface"])
+            if actual != expected or entry["numerator"] != entry["currency"] or entry["denominator"] != "USD":
+                raise ValueError("Invalid national FX identity")
         elif (
             not re.fullmatch(r"[A-Z]{3}", entry["currency"])
             or series != f"D.{entry['currency']}.EUR.SP00.A"

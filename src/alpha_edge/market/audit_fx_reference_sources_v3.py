@@ -12,7 +12,7 @@ import boto3
 import numpy as np
 import pandas as pd
 
-from alpha_edge.market.economic_series_registry_v3 import records, registry
+from alpha_edge.market.economic_series_registry_v3 import NATIONAL_PROVIDERS, records, registry
 from alpha_edge.market.eodhd_source_v3 import load_mapping, verify_bundle
 from alpha_edge.market.ingest_bronze_full_history import (
     DEFAULT_BUCKET,
@@ -33,6 +33,7 @@ from alpha_edge.market.lakehouse_v3.storage import (
     verified_frame,
 )
 from alpha_edge.market.reference_source_v3 import validate_csv
+from alpha_edge.market.national_fx_source_v3 import observations, validate_national
 from alpha_edge.market.standardize_bronze_v2 import normalize_bronze_fx_quotes
 
 SCOPE = f"{ROOT}/silver/fx_reference_audits/v1"
@@ -85,6 +86,30 @@ def cross_ecb(usd, local):
     return joined.usd / joined.local
 
 
+def return_disagreement(left, right):
+    """Compare returns only where both series share the same consecutive observations."""
+    a, b = left.dropna().sort_index(), right.dropna().sort_index()
+    shared = a.index.intersection(b.index)
+    if len(shared) < 2:
+        return {"observations": 0}
+    previous_a = pd.Series(a.index, index=a.index).shift().reindex(shared)
+    previous_b = pd.Series(b.index, index=b.index).shift().reindex(shared)
+    gap = pd.Series(shared, index=shared) - previous_a
+    valid = previous_a.eq(previous_b) & gap.dt.days.between(1, 4)
+    difference = (a.pct_change(fill_method=None) - b.pct_change(fill_method=None)).reindex(shared)
+    delta = difference.loc[valid].dropna() * 10_000
+    if delta.empty:
+        return {"observations": 0}
+    absolute = delta.abs()
+    return {
+        "observations": len(delta),
+        "median_abs_bps": float(absolute.median()),
+        "p95_abs_bps": float(absolute.quantile(0.95)),
+        "max_abs_bps": float(absolute.max()),
+        "max_date": str(absolute.idxmax().date()),
+    }
+
+
 def pair_metrics(left, right):
     a, b = left.dropna(), right.dropna()
     if a.empty or b.empty:
@@ -113,6 +138,7 @@ def pair_metrics(left, right):
             above_1pct=int(absolute.gt(1).sum()),
             above_2pct=int(absolute.gt(2).sum()),
             max_date=str(absolute.idxmax().date()),
+            fx_return_disagreement=return_disagreement(left, right),
         )
     return result
 
@@ -174,17 +200,22 @@ def read_official(s3, bucket, provider, run_id):
         }
         receipt = read_receipt(s3, bucket, run, record)
         payload = verified_bytes(s3, bucket, receipt["data"])
-        stats = validate_csv(payload, record, run["end_exclusive"], run.get("start_inclusive"))
+        validator = validate_national if provider in NATIONAL_PROVIDERS else validate_csv
+        stats = validator(payload, record, run["end_exclusive"], run.get("start_inclusive"))
         if stats != receipt["validation"]:
             raise ValueError("Official validation mismatch")
-        csv_rows = list(csv.DictReader(io.StringIO(payload.decode("utf-8-sig"))))
-        date_col = (
-            "TIME_PERIOD"
-            if provider == "ecb"
-            else ("observation_date" if "observation_date" in csv_rows[0] else "DATE")
-        )
-        value_col = "OBS_VALUE" if provider == "ecb" else record["series"]
-        raw, _ = raw_series([r[date_col] for r in csv_rows], [r[value_col] for r in csv_rows])
+        if provider in NATIONAL_PROVIDERS:
+            rows = observations(payload, record, run["end_exclusive"], run.get("start_inclusive"))
+            raw, _ = raw_series([r[0] for r in rows], [r[1] for r in rows])
+        else:
+            csv_rows = list(csv.DictReader(io.StringIO(payload.decode("utf-8-sig"))))
+            date_col = (
+                "TIME_PERIOD"
+                if provider == "ecb"
+                else ("observation_date" if "observation_date" in csv_rows[0] else "DATE")
+            )
+            value_col = "OBS_VALUE" if provider == "ecb" else record["series"]
+            raw, _ = raw_series([r[date_col] for r in csv_rows], [r[value_col] for r in csv_rows])
         currency = record["currency"]
         if currency in result:
             raise ValueError("Ambiguous official currency series")
@@ -248,10 +279,30 @@ def read_market(s3, bucket, provider, selection, currency):
     return normalized(raw, currency, direction), {"status": "available", **lineage(run, record, receipt), **stats}
 
 
-def audit(s3, bucket, *, fred_run, ecb_run, yahoo_run, aud_yahoo_run, eodhd_run, run_id, execute=False):
+def audit(
+    s3,
+    bucket,
+    *,
+    fred_run,
+    ecb_run,
+    yahoo_run,
+    aud_yahoo_run,
+    eodhd_run,
+    run_id,
+    execute=False,
+    bcb_run=None,
+    banxico_run=None,
+):
     check_id(run_id)
     fred = read_official(s3, bucket, "fred", fred_run)
     ecb = read_official(s3, bucket, "ecb", ecb_run)
+    national = {}
+    for provider, currency, source_run in (("bcb", "BRL", bcb_run), ("banxico", "MXN", banxico_run)):
+        if source_run:
+            data = read_official(s3, bucket, provider, source_run)
+            if set(data) != {currency}:
+                raise ValueError("National FX run coverage mismatch")
+            national[currency] = (provider, data[currency])
     if set(fred) != set(PAIRS) or set(ecb) != ((set(PAIRS) - {"EUR"}) | {"USD"}):
         raise ValueError("Official FX run coverage does not match audit cohort")
     y = market_selection(s3, bucket, "yahoo", yahoo_run)
@@ -283,24 +334,31 @@ def audit(s3, bucket, *, fred_run, ecb_run, yahoo_run, aud_yahoo_run, eodhd_run,
         if y_ref.get("entity_id") and e_ref.get("entity_id") and y_ref["entity_id"] != e_ref["entity_id"]:
             raise ValueError(f"Canonical market FX identity mismatch for {currency}")
         rates = {"fred": normalized(fr, currency, direction), "ecb": ec, "yahoo": y_rate, "eodhd": e_rate}
+        source_evidence = {
+            "fred": {**fr_ref, **fr_stats},
+            "ecb": {"inputs": ec_refs, "statistics": ec_stats},
+            "yahoo": y_ref,
+            "eodhd": e_ref,
+        }
+        if currency in national:
+            provider, (raw, record, ref, stats) = national[currency]
+            if record["numerator"] != currency or record["denominator"] != "USD":
+                raise ValueError("National FX quote direction mismatch")
+            rates[provider] = normalized(raw, currency, "inverse")
+            source_evidence[provider] = {**ref, **stats}
         table = pd.concat(rates, axis=1).sort_index()
-        available = [p for p in PROVIDERS if rates[p].notna().any()]
+        available = [p for p in rates if rates[p].notna().any()]
         common = table.dropna(subset=available)
         pairs = {}
-        for left, right in combinations(PROVIDERS, 2):
+        for left, right in combinations(rates, 2):
             pairs[f"{left}_vs_{right}"] = pair_metrics(rates[left], rates[right])
             if left in available and right in available and len(common):
                 pairs[f"{left}_vs_{right}"]["common_sample"] = pair_metrics(common[left], common[right])
         report["currencies"][currency] = {
-            "coverage": {p: coverage(rates[p]) for p in PROVIDERS},
+            "coverage": {p: coverage(values) for p, values in rates.items()},
             "common_observations": len(common),
             "common_providers": available,
-            "source_evidence": {
-                "fred": {**fr_ref, **fr_stats},
-                "ecb": {"inputs": ec_refs, "statistics": ec_stats},
-                "yahoo": y_ref,
-                "eodhd": e_ref,
-            },
+            "source_evidence": source_evidence,
             "pairs": pairs,
         }
         tables.append(table.rename_axis("date").reset_index().assign(currency=currency))
@@ -323,6 +381,8 @@ def main():
     parser.add_argument("--region", default=DEFAULT_REGION)
     for name in ("fred", "ecb", "yahoo", "aud-yahoo", "eodhd"):
         parser.add_argument(f"--{name}-run", required=True)
+    parser.add_argument("--bcb-run")
+    parser.add_argument("--banxico-run")
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--execute", action="store_true")
     args = parser.parse_args()
@@ -335,7 +395,7 @@ def main():
         coverage_rows.append(
             {
                 "currency": currency,
-                **{p: result["coverage"][p]["valid_dates"] for p in PROVIDERS},
+                **{p: values["valid_dates"] for p, values in result["coverage"].items()},
                 "common_dates": result["common_observations"],
             }
         )
@@ -351,6 +411,8 @@ def main():
                     "max_date": metrics.get("max_date"),
                     "above_1pct": metrics.get("above_1pct"),
                     "same_sample_p95_pct": metrics.get("common_sample", {}).get("p95_abs_pct"),
+                    "fx_return_p95_bps": metrics.get("fx_return_disagreement", {}).get("p95_abs_bps"),
+                    "fx_return_max_bps": metrics.get("fx_return_disagreement", {}).get("max_abs_bps"),
                 }
             )
     print("\n=== FX COVERAGE ===")

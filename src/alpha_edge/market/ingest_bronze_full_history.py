@@ -30,12 +30,19 @@ import pandas as pd
 from botocore.exceptions import ClientError
 
 from alpha_edge.market.ecb_source_v3 import acquire_ecb
-from alpha_edge.market.economic_series_registry_v3 import PROVIDERS, publish_registry, records, registry
+from alpha_edge.market.economic_series_registry_v3 import (
+    NATIONAL_PROVIDERS,
+    PROVIDERS,
+    publish_registry,
+    records,
+    registry,
+)
 from alpha_edge.market.eodhd_source_v3 import acquire_eodhd, load_mapping, verify_bundle
 from alpha_edge.market.fred_source_v3 import acquire_fred
 from alpha_edge.market.ingest_bronze_yahoo_v2 import acquire_yahoo_bars
 from alpha_edge.market.lakehouse_v3.registry_v3 import resolve_source_fingerprint
 from alpha_edge.market.lakehouse_v3.storage import LakehouseError, parquet_bytes, put_immutable
+from alpha_edge.market.national_fx_source_v3 import BANXICO_PARAMETER, acquire_national, validate_national, windows
 from alpha_edge.market.reference_source_v3 import validate_csv
 
 DEFAULT_BUCKET = "alpha-edge-algo"
@@ -321,7 +328,13 @@ def _completed(s3: Any, bucket: str, *, run_id: str, record: dict, verify_hash: 
         raise BronzeIngestError("Reference receipt does not match pinned run")
     data_ref = manifest.get("data", {})
     data_key = data_ref.get("key", "")
-    extension = ".csv" if _provider(record) in PROVIDERS else ".json" if _provider(record) == "eodhd" else ".parquet"
+    extension = (
+        ".json"
+        if _provider(record) in (*NATIONAL_PROVIDERS, "eodhd")
+        else ".csv"
+        if _provider(record) in PROVIDERS
+        else ".parquet"
+    )
     if not data_key.startswith(prefix + "/objects/") or not data_key.endswith(extension):
         raise BronzeIngestError(f"Existing asset data key unsafe: {data_key}")
     if not SHA_RE.fullmatch(str(data_ref.get("sha256", ""))):
@@ -331,7 +344,8 @@ def _completed(s3: Any, bucket: str, *, run_id: str, record: dict, verify_hash: 
         if _digest(actual) != data_ref["sha256"] or len(actual) != data_ref.get("bytes"):
             raise BronzeIngestError(f"Existing Bronze source object corrupt: {data_key}")
         if _provider(record) in PROVIDERS:
-            validation = validate_csv(actual, record, manifest["end_exclusive"], record.get("start_inclusive"))
+            validator = validate_national if _provider(record) in NATIONAL_PROVIDERS else validate_csv
+            validation = validator(actual, record, manifest["end_exclusive"], record.get("start_inclusive"))
             if validation != manifest["validation"]:
                 raise BronzeIngestError("Reference series validation mismatch")
             rows = validation["rows"]
@@ -363,6 +377,7 @@ def _acquire_one(
     ticker_factory: Callable | None,
     sleep: Callable[[float], None],
     eodhd_token: str | None = None,
+    banxico_token: str | None = None,
 ) -> dict:
     asset_id, symbol = record["asset_id"], _symbol(record)
     if not symbol:
@@ -370,7 +385,12 @@ def _acquire_one(
     failure = None
     for attempt in range(1, retry_count + 2):
         try:
-            if _provider(record) in PROVIDERS:
+            if _provider(record) in NATIONAL_PROVIDERS:
+                payload, validation, provenance = acquire_national(
+                    record, end, record.get("start_inclusive"), banxico_token
+                )
+                extension, content_type = ".json", "application/json"
+            elif _provider(record) in PROVIDERS:
                 acquire = acquire_fred if _provider(record) == "fred" else acquire_ecb
                 payload, validation, provenance = acquire(record, end, record.get("start_inclusive"))
                 extension, content_type = ".csv", "text/csv"
@@ -573,6 +593,8 @@ def ingest(
         all_assets = records(document, provider, category)
         for record in all_assets:
             record.update(registry_version=fingerprint, start_inclusive=start, end_exclusive=end)
+            if provider in NATIONAL_PROVIDERS:
+                list(windows(record, end, start))
         source = {
             "source_fingerprint": fingerprint,
             "registry_version": fingerprint,
@@ -661,12 +683,23 @@ def ingest(
             )
         return report
     eodhd_token = None
+    banxico_token = None
     if provider == "eodhd":
         eodhd_token = boto3.client("ssm", region_name=region).get_parameter(
             Name="/alpha-edge/market-data/eodhd/api-key", WithDecryption=True
         )["Parameter"]["Value"]
         if not eodhd_token:
             raise BronzeIngestError("Empty EODHD credential")
+    if provider == "banxico":
+        # Only the normal provider credential is read, and never logged or persisted.
+        try:
+            banxico_token = boto3.client("ssm", region_name=region).get_parameter(
+                Name=BANXICO_PARAMETER, WithDecryption=True
+            )["Parameter"]["Value"]
+        except ClientError:
+            raise BronzeIngestError(f"Unable to read Banxico credential from SSM {BANXICO_PARAMETER}") from None
+        if not banxico_token:
+            raise BronzeIngestError("Empty Banxico credential")
     completed = []
     failures = []
     skipped = []
@@ -734,6 +767,7 @@ def ingest(
                     ticker_factory=ticker_factory,
                     sleep=sleep,
                     eodhd_token=eodhd_token,
+                    banxico_token=banxico_token,
                 )
                 completed.append(result)
                 manifest = _completed(s3, bucket, run_id=run_id, record=record, verify_hash=False)

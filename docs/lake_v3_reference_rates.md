@@ -74,3 +74,37 @@ coverage and also on the intersection of available providers. No interpolation
 or price substitutions. Differences do not prove errors or synchronized
 observation timestamps. Add `--execute` to write immutable rates and a JSON
 manifest under `silver/fx_reference_audits/v1`. No valuation source is selected.
+
+## National central-bank rates
+
+BCB SGS series 1 is the official daily USD offer rate (BRL per USD);
+Banxico SIE SF43718 is the FIX determination-date rate (MXN per USD).
+Only modern currency units are requested (BRL from 1994-07-01; MXN from
+1993-01-01). Earlier redenominations require an explicit historical policy.
+Requests are bounded to five-year windows and exact raw JSON responses are
+retained inside a checksummed immutable bundle. Use the shared CLI:
+
+```bash
+poetry run python -m alpha_edge.market.ingest_bronze_full_history ingest \
+  --provider bcb --category fx --run-id official-fx-bcb-20261130 --end 2026-11-30
+poetry run python -m alpha_edge.market.ingest_bronze_full_history ingest \
+  --provider banxico --category fx --run-id official-fx-banxico-20261130 --end 2026-11-30
+```
+
+BCB requires no token. Banxico requires a registered SIE token stored as
+SSM SecureString `/alpha-edge/market-data/banxico/api-key` in eu-west-1;
+the token is read only by the executing job and sent as an HTTP header.
+Add `--execute` to ingest, then use the same CLI `verify` with provider
+and run ID. Historical registry versions remain readable.
+
+The comparative audit accepts optional `--bcb-run` and `--banxico-run`;
+use a new audit run ID. It reports absolute FX-return disagreement in bps
+on dates with the same immediately preceding valid observation in both
+series (maximum four calendar days). A level difference alone does not
+establish a difference in returns. No market-close timing or historical
+publication instants have been verified.
+
+Source documentation:
+- https://dadosabertos.bcb.gov.br/dataset/1-taxa-de-cambio---livre---dolar-americano-venda---diario
+- https://www.banxico.org.mx/SieAPIRest/swagger/index.html
+- https://www.banxico.org.mx/SieAPIRest/service/v1/token

@@ -53,3 +53,24 @@ Provider references:
 - https://data.ecb.europa.eu/help/api/data
 - https://www.federalreserve.gov/Releases/H10/hist/
 - https://www.ecb.europa.eu/stats/policy_and_exchange_rates/euro_reference_exchange_rates/html/index.en.html
+
+## Four-provider comparative audit
+
+```bash
+poetry run python -m alpha_edge.market.audit_fx_reference_sources_v3 \
+  --fred-run official-fx-fred-20261130 \
+  --ecb-run official-fx-ecb-20261130 \
+  --yahoo-run bronze-recovery-20261117 \
+  --aud-yahoo-run bronze-aea93-cross-market-20261118 \
+  --eodhd-run eodhd-full-universe-20261124 \
+  --run-id aea95-fx-four-provider-20261130
+```
+
+The AUD override is required because the earlier Yahoo run identified a different
+instrument. Currency pair direction is explicit; MXN is reported unavailable from
+market sources if not included in the pinned runs. The audit uses matching date
+labels and USD-per-local-unit rates, compares each provider pair over its common
+coverage and also on the intersection of available providers. No interpolation
+or price substitutions. Differences do not prove errors or synchronized
+observation timestamps. Add `--execute` to write immutable rates and a JSON
+manifest under `silver/fx_reference_audits/v1`. No valuation source is selected.

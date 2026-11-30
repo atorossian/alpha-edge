@@ -1,6 +1,7 @@
-"""Full-history market data -> immutable S3 Bronze, using the CURRENT universe.
+"""Full-history market data and reference series -> immutable S3 Bronze.
 
-Inputs: ONLY the five versioned universe-configuration CSVs snapshotted in S3.
+Market inputs: the five versioned universe-configuration CSVs in S3.
+Reference inputs: a separate, checksum-pinned economic-series registry.
 No historical market data or v1/v2 lake artifacts are read. No local files,
 local data caches, FX conversion, adjusted-return calculation, or repair.
 
@@ -28,20 +29,25 @@ import numpy as np
 import pandas as pd
 from botocore.exceptions import ClientError
 
+from alpha_edge.market.ecb_source_v3 import acquire_ecb
+from alpha_edge.market.economic_series_registry_v3 import PROVIDERS, publish_registry, records, registry
 from alpha_edge.market.eodhd_source_v3 import acquire_eodhd, load_mapping, verify_bundle
+from alpha_edge.market.fred_source_v3 import acquire_fred
 from alpha_edge.market.ingest_bronze_yahoo_v2 import acquire_yahoo_bars
 from alpha_edge.market.lakehouse_v3.registry_v3 import resolve_source_fingerprint
 from alpha_edge.market.lakehouse_v3.storage import LakehouseError, parquet_bytes, put_immutable
+from alpha_edge.market.reference_source_v3 import validate_csv
 
 DEFAULT_BUCKET = "alpha-edge-algo"
 DEFAULT_REGION = "eu-west-1"
 SNAPSHOT_ROOT = "market/lake_v3/config/source_snapshots"
 BRONZE_ROOT = "market/lake_v3/bronze/full_history"
 EODHD_ROOT = "market/lake_v3/bronze/eodhd_full_history/v1"
+REFERENCE_ROOT = "market/lake_v3/bronze/reference_rates/v1"
 
 
 def _root(provider):
-    return {"yahoo": BRONZE_ROOT, "eodhd": EODHD_ROOT}[provider]
+    return {"yahoo": BRONZE_ROOT, "eodhd": EODHD_ROOT, **{p: f"{REFERENCE_ROOT}/{p}" for p in PROVIDERS}}[provider]
 
 
 def _provider(record):
@@ -49,7 +55,13 @@ def _provider(record):
 
 
 def _symbol(record):
-    return record.get("provider_symbol", record["yahoo_ticker"])
+    return record["provider_symbol"] if "provider_symbol" in record else record["yahoo_ticker"]
+
+
+def _asset_schema(provider):
+    if provider in PROVIDERS:
+        return "alpha_edge_economic_series_receipt_v1"
+    return "alpha_edge_eodhd_asset_v1" if provider == "eodhd" else "alpha_edge_full_history_asset_v1"
 
 
 SOURCE_NAMES = (
@@ -109,6 +121,9 @@ def _get_optional(s3: Any, bucket: str, key: str) -> bytes | None:
 
 
 def _put_immutable(s3: Any, bucket: str, key: str, payload: bytes, content_type: str) -> None:
+    scope = next((root for root in (BRONZE_ROOT, EODHD_ROOT, REFERENCE_ROOT) if key.startswith(root + "/")), None)
+    if scope is None:
+        raise BronzeIngestError("Unsafe Bronze write scope")
     try:
         put_immutable(
             s3,
@@ -116,7 +131,7 @@ def _put_immutable(s3: Any, bucket: str, key: str, payload: bytes, content_type:
             key,
             payload,
             content_type=content_type,
-            scope=EODHD_ROOT if key.startswith(EODHD_ROOT + "/") else BRONZE_ROOT,
+            scope=scope,
         )
     except LakehouseError as exc:
         raise BronzeIngestError(str(exc)) from exc
@@ -233,7 +248,8 @@ def load_universe(s3: Any, bucket: str, fingerprint: str) -> tuple[list[dict], d
 
 def _target_prefix(run_id: str, asset_id: str, provider: str = "yahoo") -> str:
     token = _digest(asset_id.encode("utf-8"))
-    return f"{_root(provider)}/runs/{run_id}/assets/{token}"
+    entity = "series" if provider in PROVIDERS else "assets"
+    return f"{_root(provider)}/runs/{run_id}/{entity}/{token}"
 
 
 def _check_bars(frame: pd.DataFrame, record: dict) -> dict:
@@ -267,7 +283,9 @@ def _check_bars(frame: pd.DataFrame, record: dict) -> dict:
 
 
 def _write_run(s3: Any, bucket: str, *, run_id: str, run_config: dict, execute: bool) -> None:
-    provider = "eodhd" if run_config.get("provider_parameters", {}).get("provider") == "eodhd" else "yahoo"
+    provider = run_config.get("provider_parameters", {}).get("provider", "yahoo_finance")
+    if provider == "yahoo_finance":
+        provider = "yahoo"
     key = f"{_root(provider)}/runs/{run_id}/run.json"
     existing = _get_optional(s3, bucket, key)
     if existing is not None:
@@ -284,7 +302,7 @@ def _completed(s3: Any, bucket: str, *, run_id: str, record: dict, verify_hash: 
     if blob is None:
         return None
     manifest = json.loads(blob)
-    schema = "alpha_edge_eodhd_asset_v1" if _provider(record) == "eodhd" else "alpha_edge_full_history_asset_v1"
+    schema = _asset_schema(_provider(record))
     if (
         manifest.get("schema") != schema
         or manifest.get("asset_id") != record["asset_id"]
@@ -293,9 +311,17 @@ def _completed(s3: Any, bucket: str, *, run_id: str, record: dict, verify_hash: 
         or manifest.get("status") != "committed"
     ):
         raise BronzeIngestError(f"Existing asset commit is incompatible: {prefix}")
+    if _provider(record) in PROVIDERS and (
+        manifest.get("registry_version") != record["registry_version"]
+        or manifest.get("start_inclusive") != record.get("start_inclusive")
+        or manifest.get("end_exclusive") != record["end_exclusive"]
+        or manifest.get("series_id") != record["asset_id"]
+        or manifest.get("production_eligible") is not False
+    ):
+        raise BronzeIngestError("Reference receipt does not match pinned run")
     data_ref = manifest.get("data", {})
     data_key = data_ref.get("key", "")
-    extension = ".json" if _provider(record) == "eodhd" else ".parquet"
+    extension = ".csv" if _provider(record) in PROVIDERS else ".json" if _provider(record) == "eodhd" else ".parquet"
     if not data_key.startswith(prefix + "/objects/") or not data_key.endswith(extension):
         raise BronzeIngestError(f"Existing asset data key unsafe: {data_key}")
     if not SHA_RE.fullmatch(str(data_ref.get("sha256", ""))):
@@ -303,8 +329,13 @@ def _completed(s3: Any, bucket: str, *, run_id: str, record: dict, verify_hash: 
     if verify_hash:
         actual = _read(s3, bucket, data_key)
         if _digest(actual) != data_ref["sha256"] or len(actual) != data_ref.get("bytes"):
-            raise BronzeIngestError(f"Existing Bronze source Parquet corrupt: {data_key}")
-        if _provider(record) == "eodhd":
+            raise BronzeIngestError(f"Existing Bronze source object corrupt: {data_key}")
+        if _provider(record) in PROVIDERS:
+            validation = validate_csv(actual, record, manifest["end_exclusive"], record.get("start_inclusive"))
+            if validation != manifest["validation"]:
+                raise BronzeIngestError("Reference series validation mismatch")
+            rows = validation["rows"]
+        elif _provider(record) == "eodhd":
             rows = verify_bundle(actual, record, manifest["end_exclusive"])["rows"]
         else:
             rows = len(pd.read_parquet(io.BytesIO(actual), engine="pyarrow"))
@@ -339,7 +370,11 @@ def _acquire_one(
     failure = None
     for attempt in range(1, retry_count + 2):
         try:
-            if _provider(record) == "eodhd":
+            if _provider(record) in PROVIDERS:
+                acquire = acquire_fred if _provider(record) == "fred" else acquire_ecb
+                payload, validation, provenance = acquire(record, end, record.get("start_inclusive"))
+                extension, content_type = ".csv", "text/csv"
+            elif _provider(record) == "eodhd":
                 payload, validation, provenance = acquire_eodhd(record, end, eodhd_token)
                 extension, content_type = "json", "application/json"
             else:
@@ -360,7 +395,7 @@ def _acquire_one(
             sha = _digest(payload)
             data_key = f"{prefix}/objects/{sha}.{extension}"
             _put_immutable(s3, bucket, data_key, payload, content_type)
-            schema = "alpha_edge_eodhd_asset_v1" if _provider(record) == "eodhd" else "alpha_edge_full_history_asset_v1"
+            schema = _asset_schema(_provider(record))
             manifest = {
                 "schema": schema,
                 "run_id": run_id,
@@ -376,6 +411,16 @@ def _acquire_one(
                 "validation": validation,
                 "provenance": provenance,
             }
+            if _provider(record) in PROVIDERS:
+                manifest.update(
+                    entity_type="economic_series",
+                    series_id=asset_id,
+                    registry_version=record["registry_version"],
+                    start_inclusive=record.get("start_inclusive"),
+                    period_requested="bounded" if record.get("start_inclusive") else "max",
+                    retrieved_at_utc=_utc_now(),
+                    production_eligible=False,
+                )
             _put_immutable(
                 s3,
                 bucket,
@@ -442,7 +487,13 @@ def _audit_event(
         "entity_type": "bronze_full_history",
         "entity_id": record["asset_id"] if record else None,
         "source_script": "ingest_bronze_full_history.py",
-        "source_mode": "eodhd_full_history" if provider == "eodhd" else "yahoo_finance_full_history",
+        "source_mode": (
+            f"{provider}_reference_series"
+            if provider in PROVIDERS
+            else "eodhd_full_history"
+            if provider == "eodhd"
+            else "yahoo_finance_full_history"
+        ),
         "created_at_utc": now.isoformat(),
         "status": status,
         "input_args": {
@@ -487,7 +538,7 @@ def ingest(
     s3: Any,
     bucket: str,
     *,
-    fingerprint: str,
+    fingerprint: str | None,
     run_id: str,
     end: str,
     execute: bool = False,
@@ -502,6 +553,8 @@ def ingest(
     provider: str = "yahoo",
     mapping_version: str | None = None,
     region: str = DEFAULT_REGION,
+    category: str = "fx",
+    start: str | None = None,
 ) -> dict:
     if not SAFE_RUN.fullmatch(run_id):
         raise BronzeIngestError("run_id must be 3–80 lowercase letters/digits/hyphens/underscores")
@@ -511,22 +564,38 @@ def ingest(
         raise BronzeIngestError("Invalid retry or pacing configuration")
     if progress_every <= 0 or print_first_failures < 0:
         raise BronzeIngestError("Invalid progress reporting configuration")
-    all_assets, source = load_universe(s3, bucket, fingerprint)
+    if start is not None and (provider not in PROVIDERS or date.fromisoformat(start) >= date.fromisoformat(end)):
+        raise BronzeIngestError("Bounded start must precede end and is supported only for reference series")
+    if provider in PROVIDERS:
+        if mapping_version is not None:
+            raise BronzeIngestError("EODHD mapping version is not applicable to reference series")
+        document, fingerprint = registry(s3, bucket, fingerprint)
+        all_assets = records(document, provider, category)
+        for record in all_assets:
+            record.update(registry_version=fingerprint, start_inclusive=start, end_exclusive=end)
+        source = {
+            "source_fingerprint": fingerprint,
+            "registry_version": fingerprint,
+            "source_git_commit": None,
+            "universe_total": len(all_assets),
+            "included": len(all_assets),
+            "entity_type": "economic_series",
+        }
+    else:
+        all_assets, source = load_universe(s3, bucket, fingerprint)
     selected = all_assets
     if only:
         requested = {x.strip() for x in only if x.strip()}
         matches = [
-            a
-            for a in all_assets
-            if a["asset_id"] in requested or a["ticker"] in requested or a["yahoo_ticker"] in requested
+            a for a in all_assets if a["asset_id"] in requested or a["ticker"] in requested or _symbol(a) in requested
         ]
-        found = {value for a in matches for value in (a["asset_id"], a["ticker"], a["yahoo_ticker"])}
+        found = {value for a in matches for value in (a["asset_id"], a["ticker"], _symbol(a))}
         unknown = requested - found
         if unknown:
             raise BronzeIngestError(f"Unknown or excluded asset selector(s): {sorted(unknown)}")
         # Never silently select several listings via an ambiguous bare ticker.
         for requested_name in requested:
-            if sum(requested_name in (a["ticker"], a["yahoo_ticker"], a["asset_id"]) for a in matches) > 1:
+            if sum(requested_name in (a["ticker"], _symbol(a), a["asset_id"]) for a in matches) > 1:
                 raise BronzeIngestError(f"Ambiguous asset selector {requested_name}; use asset_id")
         selected = sorted(matches, key=lambda a: a["asset_id"])
     root = _root(provider)
@@ -557,9 +626,26 @@ def ingest(
             "period": "max",
             "mapping_version": mapping_version,
         }
+    if provider in PROVIDERS:
+        config.update(
+            schema="alpha_edge_economic_series_run_v1",
+            entity_type="economic_series",
+            registry_version=fingerprint,
+            start_inclusive=start,
+            production_eligible=False,
+            provider_parameters={
+                "provider": provider,
+                "interval": "1d",
+                "period": "bounded" if start else "max",
+                "category": category,
+            },
+        )
+        _write_run(s3, bucket, run_id=run_id, run_config=config, execute=False)
+        if execute:
+            publish_registry(s3, bucket, document, fingerprint)
     _write_run(s3, bucket, run_id=run_id, run_config=config, execute=execute)
     if not execute:
-        return {
+        report = {
             "state": "dry_run",
             "source": source,
             "run_id": run_id,
@@ -567,6 +653,13 @@ def ingest(
             "writes": 0,
             "end_exclusive": end,
         }
+        if provider in PROVIDERS:
+            report.update(
+                start_inclusive=start,
+                series=[_symbol(record) for record in selected],
+                production_eligible=False,
+            )
+        return report
     eodhd_token = None
     if provider == "eodhd":
         eodhd_token = boto3.client("ssm", region_name=region).get_parameter(
@@ -589,7 +682,7 @@ def ingest(
         f"included_total:  {source['included']}\\n"
         f"selected:        {total}\\n"
         f"end_exclusive:   {end}\\n"
-        f"source:          {provider} 1d (period=max)\\n"
+        f"source:          {provider} 1d (period={'bounded' if start else 'max'})\\n"
         f"audit:           s3://{bucket}/{root}/runs/{run_id}/audit/\\n",
         flush=True,
     )
@@ -608,9 +701,12 @@ def ingest(
         aid = record["asset_id"]
         symbol = _symbol(record)
         try:
-            existing = _completed(s3, bucket, run_id=run_id, record=record, verify_hash=False)
+            existing = _completed(s3, bucket, run_id=run_id, record=record, verify_hash=provider in PROVIDERS)
             if existing:
-                skipped.append({"asset_id": aid, "ticker": symbol})
+                resumed_record = {"asset_id": aid, "ticker": symbol}
+                if provider in PROVIDERS:
+                    resumed_record.update(existing["validation"])
+                skipped.append(resumed_record)
                 _audit_event(
                     s3,
                     bucket,
@@ -728,6 +824,14 @@ def ingest(
         "failure_details": failures,
         "successes": completed,
     }
+    if provider in PROVIDERS:
+        result.update(
+            entity_type="economic_series",
+            registry_version=fingerprint,
+            start_inclusive=start,
+            production_eligible=False,
+            reference_series_coverage=completed + skipped,
+        )
     key = f"{root}/runs/{run_id}/reports/{datetime.now(timezone.utc):%Y%m%dT%H%M%S}-{uuid.uuid4().hex}.json"
     _put_immutable(s3, bucket, key, _json_bytes(result), "application/json")
     result["report_s3_uri"] = f"s3://{bucket}/{key}"
@@ -768,21 +872,53 @@ def ingest(
 
 
 def verify(
-    s3: Any, bucket: str, *, fingerprint: str, run_id: str, only: list[str] | None = None, provider: str = "yahoo"
+    s3: Any,
+    bucket: str,
+    *,
+    fingerprint: str | None,
+    run_id: str,
+    only: list[str] | None = None,
+    provider: str = "yahoo",
 ) -> dict:
     """Independent full-byte/Parquet check of every selected S3 asset commit."""
     config_key = f"{_root(provider)}/runs/{run_id}/run.json"
     config = json.loads(_read(s3, bucket, config_key))
+    if provider in PROVIDERS and fingerprint is None:
+        fingerprint = config.get("registry_version")
     if config.get("source_fingerprint") != fingerprint:
         raise BronzeIngestError("Run snapshot fingerprint differs from verification request")
-    assets, _ = load_universe(s3, bucket, fingerprint)
+    if provider in PROVIDERS:
+        if (
+            config.get("schema") != "alpha_edge_economic_series_run_v1"
+            or config.get("provider_parameters", {}).get("provider") != provider
+            or config.get("registry_version") != fingerprint
+            or not fingerprint
+        ):
+            raise BronzeIngestError("Reference run provider or registry mismatch")
+        document, _ = registry(s3, bucket, fingerprint)
+        assets = records(document, provider, config["provider_parameters"]["category"])
+        for record in assets:
+            record.update(
+                registry_version=fingerprint,
+                start_inclusive=config.get("start_inclusive"),
+                end_exclusive=config["end_exclusive"],
+            )
+    else:
+        assets, _ = load_universe(s3, bucket, fingerprint)
     current = {a["asset_id"]: a for a in assets}
     wanted = config.get("requested_asset_ids", [])
-    if not isinstance(wanted, list) or len(wanted) != len(set(wanted)):
+    if not isinstance(wanted, list) or len(wanted) != len(set(wanted)) or (provider in PROVIDERS and not wanted):
         raise BronzeIngestError("Invalid run-selected asset IDs")
     if only:
         selected = {s.strip() for s in only}
-        wanted = [i for i in wanted if i in selected or current.get(i, {}).get("ticker") in selected]
+        if provider in PROVIDERS:
+            matches = {i: {i, current[i]["ticker"], _symbol(current[i])} & selected for i in wanted}
+            found = set().union(*matches.values())
+            if found != selected:
+                raise BronzeIngestError("Unknown reference selector in run")
+            wanted = [i for i in wanted if matches[i]]
+        else:
+            wanted = [i for i in wanted if i in selected or current.get(i, {}).get("ticker") in selected]
     if provider == "eodhd":
         mapped = load_mapping(
             s3, bucket, [current[i] for i in wanted], config["provider_parameters"]["mapping_version"]
@@ -822,9 +958,12 @@ def main() -> None:
         p.add_argument("--region", default=DEFAULT_REGION)
         p.add_argument("--source-fingerprint", help="Override the active S3 universe with a pinned snapshot SHA256")
         p.add_argument("--run-id", required=True)
-        p.add_argument("--provider", choices=("yahoo", "eodhd"), default="yahoo")
+        p.add_argument("--provider", choices=("yahoo", "eodhd", *PROVIDERS), default="yahoo")
+        p.add_argument("--registry-version", help="Pinned economic series registry SHA256 (FRED/ECB only)")
         p.add_argument("--only", default="", help="Comma-separated pilot selectors; omit for ALL included assets")
         if name == "ingest":
+            p.add_argument("--category", choices=("fx",), default="fx")
+            p.add_argument("--start", help="Inclusive reference-series date for bounded ingestion")
             p.add_argument("--mapping-version", help="SHA256 of EODHD mapping registry")
             p.add_argument("--end", required=True, help="Exclusive date YYYY-MM-DD, before today's partial candle")
             p.add_argument("--execute", action="store_true", help="Explicit S3 writes; otherwise only dry run")
@@ -835,7 +974,14 @@ def main() -> None:
             p.add_argument("--verbose-yahoo", action="store_true", help="Show raw yfinance diagnostics")
     args = parser.parse_args()
     s3 = boto3.client("s3", region_name=args.region)
-    fingerprint = resolve_source_fingerprint(s3, args.bucket, args.source_fingerprint)
+    if args.provider in PROVIDERS:
+        if args.source_fingerprint:
+            parser.error("Reference series use --registry-version, not --source-fingerprint")
+        fingerprint = args.registry_version
+    else:
+        if args.registry_version:
+            parser.error("--registry-version is only for reference providers")
+        fingerprint = resolve_source_fingerprint(s3, args.bucket, args.source_fingerprint)
     selectors = [x.strip() for x in args.only.split(",") if x.strip()] or None
     if args.command == "ingest":
         if not args.verbose_yahoo:
@@ -858,6 +1004,8 @@ def main() -> None:
             provider=args.provider,
             mapping_version=args.mapping_version,
             region=args.region,
+            category=args.category,
+            start=args.start,
         )
     else:
         output = verify(

@@ -23,7 +23,7 @@ from alpha_edge.market.lakehouse_v3.storage import (
 )
 
 SCOPE = f"{ROOT}/silver/usd_candidates/v1"
-POLICY = {
+POLICY_V1 = {
     "version": "official-reference-usd-v1",
     "providers": {"EUR": "ecb", "AUD": "ecb", "JPY": "ecb", "CNY": "ecb", "BRL": "bcb", "MXN": "banxico"},
     "usd": "identity",
@@ -34,6 +34,12 @@ POLICY = {
     "missing_reference": "bounded_previous_observation_same_provider_only",
     "timing_verified": False,
     "historical_vintage_verified": False,
+}
+POLICY = {
+    **POLICY_V1,
+    "version": "official-reference-usd-v2",
+    "market_close_cutoff": "pinned_scheduled_market_close_utc_or_crypto_daily_utc_boundary",
+    "crypto_boundary": "expected_CRYPTO_24_7_Yahoo_USD_1d_bar_UTC_midnight_label_plus_one_day",
 }
 PRICE_COLS = (
     "candidate_open",
@@ -106,6 +112,44 @@ def align_rates(session_dates, cutoff, currency, rates):
     return result
 
 
+def crypto_daily_close(out, calendar, day, cal_day, close, *, asset_id):
+    """Derive a valuation boundary, not a verified bar publication timestamp.
+
+    The pinned calendar must identify a 24/7 cryptocurrency and both source
+    artifacts must preserve an explicitly offset-aware UTC-midnight daily label.
+    An unexpected label retains the missing cutoff instead of guessing.
+    """
+    if not asset_id.startswith("CRYPTO:"):
+        return close
+    cal_col = "effective_calendar_id" if "effective_calendar_id" in calendar else "calendar_id"
+    required = {"source_timestamp", "provider", "interval", "currency_original"}
+    if cal_col not in calendar or not required <= set(calendar) or not required <= set(out):
+        raise ValueError(f"Missing crypto session evidence: {asset_id}")
+    pinned = calendar.set_index(cal_day).reindex(day).reset_index(drop=True)
+    midnight = day.dt.tz_localize("UTC")
+
+    def utc_label(frame):
+        raw = frame.source_timestamp.astype("string")
+        explicit_utc = raw.str.endswith(("+00:00", "Z"), na=False)
+        parsed = pd.to_datetime(raw.where(explicit_utc), utc=True, errors="coerce", format="mixed")
+        return explicit_utc & parsed.eq(midnight)
+
+    supported = (
+        pinned[cal_col].eq("CRYPTO_24_7")
+        & out.candidate_expected_session.eq(True)
+        & out.candidate_origin.eq("bronze")
+        & out.provider.eq("yahoo_finance")
+        & pinned.provider.eq("yahoo_finance")
+        & out.interval.eq("1d")
+        & pinned.interval.eq("1d")
+        & out.currency_original.eq("USD")
+        & pinned.currency_original.eq("USD")
+        & utc_label(out)
+        & utc_label(pinned)
+    )
+    return close.mask(close.isna() & supported.fillna(False), midnight + pd.Timedelta(days=1))
+
+
 def convert(frame, calendar, rates, *, asset_id):
     """Append valuation fields; the original local candidate is never edited."""
     if "session_date" not in frame.columns:
@@ -123,6 +167,7 @@ def convert(frame, calendar, rates, *, asset_id):
         raise ValueError("Duplicate calendar date")
     scheduled = pd.to_datetime(calendar.scheduled_market_close_utc, utc=True, errors="raise")
     close = day.map(pd.Series(scheduled.array, index=cal_day))
+    close = crypto_daily_close(out, calendar, day, cal_day, close, asset_id=asset_id)
     common = day.dt.tz_localize("UTC") + pd.Timedelta(days=1, hours=6)
     # Never label currency pairs themselves as translated securities.
     fx_asset = out.provider_symbol.map(lambda s: bool(FX_SYMBOL.fullmatch(str(s))))
@@ -203,7 +248,7 @@ def convert(frame, calendar, rates, *, asset_id):
     return out
 
 
-def run(s3, bucket, plan_ref, fx_ref, run_id, only, workers, execute):
+def run(s3, bucket, plan_ref, fx_ref, run_id, only, workers, execute, reuse_ref=None):
     check_id(run_id)
     if not 1 <= workers <= 16:
         raise ValueError("workers must be between 1 and 16")
@@ -222,6 +267,42 @@ def run(s3, bucket, plan_ref, fx_ref, run_id, only, workers, execute):
     selected = [a for a in assets if not only or a["asset_id"] in only]
     root = f"{SCOPE}/runs/{run_id}"
     config = {"plan": plan_ref, "fx": fx_ref, "policy": POLICY, "selected": sorted(a["asset_id"] for a in selected)}
+    reused = {}
+    entries = {}
+    if reuse_ref:
+        if only:
+            raise ValueError("Full-universe reuse cannot be combined with --only")
+        base = json.loads(verified_bytes(s3, bucket, reuse_ref))
+        if (
+            base.get("schema") != "alpha_edge_silver_usd_candidate_v1"
+            or base.get("policy") != POLICY_V1
+            or base.get("plan") != plan_ref
+            or base.get("fx") != fx_ref
+            or base.get("rates") != audit["rates"]
+            or base.get("production_eligible") is not False
+            or base.get("observation_time_verified") is not False
+            or set(base.get("selected", [])) != ids
+        ):
+            raise ValueError("Reuse requires the exact pinned full-universe v1 candidate")
+        entries = {a["asset_id"]: a for a in base["assets"]}
+        if set(entries) != ids or len(entries) != len(base["assets"]):
+            raise ValueError("Reuse population mismatch")
+        for a in selected:
+            aid = a["asset_id"]
+            prior = entries[aid]
+            ref = prior["output"]
+            if (
+                prior["source"] != a["output"]
+                or prior["calendar"] != a["calendar"]
+                or prior["rows"] != a["candidate_rows"]
+                or not re.fullmatch(r"[0-9a-f]{64}", ref["sha256"])
+                or ref["key"]
+                != f"{SCOPE}/runs/{check_id(base['run_id'])}/objects/{digest(aid.encode())}/{ref['sha256']}.parquet"
+            ):
+                raise ValueError(f"Reuse input/output identity mismatch: {aid}")
+            if not aid.startswith("CRYPTO:"):
+                reused[aid] = prior
+        config["reuse_unchanged_from"] = reuse_ref
 
     def save(key, payload, content_type):
         return put_immutable(s3, bucket, key, payload, content_type=content_type, scope=SCOPE)
@@ -231,6 +312,8 @@ def run(s3, bucket, plan_ref, fx_ref, run_id, only, workers, execute):
 
     def process(a):
         aid = a["asset_id"]
+        if aid in reused:
+            return reused[aid]
         frame = verified_frame(s3, bucket, a["output"])
         if len(frame) != a["candidate_rows"]:
             raise ValueError(f"Candidate row count mismatch: {aid}")
@@ -249,6 +332,8 @@ def run(s3, bucket, plan_ref, fx_ref, run_id, only, workers, execute):
                 "prices": int(result[prefix + "close"].notna().sum()),
                 "fx_status": result[prefix + "fx_status"].value_counts().to_dict(),
             }
+        if aid in entries and summary["eod"] != entries[aid]["eod"]:
+            raise ValueError(f"Crypto change unexpectedly changed common EOD coverage: {aid}")
         if execute:
             payload = parquet_bytes(result)
             summary["output"] = save(
@@ -271,6 +356,8 @@ def run(s3, bucket, plan_ref, fx_ref, run_id, only, workers, execute):
         "rates": audit["rates"],
         "production_eligible": False,
         "observation_time_verified": False,
+        "reused_asset_count": len(reused),
+        "rebuilt_asset_count": len(selected) - len(reused),
         "assets": reports,
     }
     if execute:
@@ -288,9 +375,16 @@ def main():
     parser.add_argument("--fx-sha256", required=True)
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--only", action="append")
+    parser.add_argument("--reuse-unchanged-key")
+    parser.add_argument("--reuse-unchanged-sha256")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--execute", action="store_true")
     args = parser.parse_args()
+    if bool(args.reuse_unchanged_key) != bool(args.reuse_unchanged_sha256):
+        parser.error("Both reuse manifest key and SHA-256 are required")
+    reuse_ref = (
+        {"key": args.reuse_unchanged_key, "sha256": args.reuse_unchanged_sha256} if args.reuse_unchanged_key else None
+    )
     doc = run(
         boto3.client("s3", region_name=args.region),
         args.bucket,
@@ -300,12 +394,15 @@ def main():
         args.only,
         args.workers,
         args.execute,
+        reuse_ref,
     )
     print(
         json.dumps(
             {
                 **{k: v for k, v in doc.items() if k != "assets"},
                 "asset_count": len(doc["assets"]),
+                "eod_total_returns": sum(a["eod"]["total_returns"] for a in doc["assets"]),
+                "close_total_returns": sum(a["close"]["total_returns"] for a in doc["assets"]),
                 "assets": doc["assets"] if len(doc["assets"]) <= 15 else None,
             },
             indent=2,

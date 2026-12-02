@@ -4,6 +4,7 @@ import pandas as pd
 import pytest
 from moto import mock_aws
 
+from alpha_edge.market import build_silver_usd_v3 as builder
 from alpha_edge.market.build_silver_usd_v3 import POLICY, convert, prepare_rates, run
 from alpha_edge.market.lakehouse_v3.storage import put_json, put_parquet, verified_frame
 
@@ -93,8 +94,51 @@ def test_missing_scheduled_close_and_missing_local_return():
     assert result.usd_eod_segment_id.iloc[1] != result.usd_eod_segment_id.iloc[2]
 
 
+def crypto_sample():
+    frame, calendar = sample("USD", "BTC-USD")
+    for data in (frame, calendar):
+        data["asset_id"] = "CRYPTO:BTC-USD"
+        data["provider"] = "yahoo_finance"
+        data["interval"] = "1d"
+        data["currency_original"] = "USD"
+        data["source_timestamp"] = data.session_date + "T00:00:00+00:00"
+    calendar["calendar_id"] = "CRYPTO_24_7"
+    calendar["scheduled_market_close_utc"] = None
+    return frame, calendar
+
+
+def test_crypto_utc_boundary_preserves_eod_and_local_returns():
+    frame, calendar = crypto_sample()
+    result = convert(frame, calendar, official_rates(), asset_id="CRYPTO:BTC-USD")
+    assert result.usd_close_valuation_at.eq(pd.to_datetime(frame.session_date, utc=True) + pd.Timedelta(days=1)).all()
+    assert result.usd_close_fx_status.eq("usd_identity").all()
+    for field in ("close", "total_return", "price_return", "reference_return", "segment_adjusted_close"):
+        pd.testing.assert_series_equal(result["usd_close_" + field], result["usd_eod_" + field], check_names=False)
+    pd.testing.assert_frame_equal(result[frame.columns], frame)
+    assert not result.usd_observation_time_verified.any()
+
+
+@pytest.mark.parametrize("bad_label", ["2024-01-08T00:00:00", "2024-01-08T00:00:00+01:00", "2024-01-08T01:00:00+00:00"])
+def test_invalid_crypto_source_label_does_not_invent_cutoff(bad_label):
+    frame, calendar = crypto_sample()
+    frame.loc[1, "source_timestamp"] = bad_label
+    result = convert(frame, calendar, official_rates(), asset_id="CRYPTO:BTC-USD")
+    assert result.usd_close_fx_status.iloc[1] == "missing_cutoff"
+    assert result.usd_close_total_return.iloc[1:3].isna().all()
+
+
+def test_crypto_calendar_and_quarantine_restrictions_preserved():
+    frame, calendar = crypto_sample()
+    calendar.loc[1, "calendar_id"] = "NYSE"
+    frame.loc[2, "historical_quarantine"] = True
+    result = convert(frame, calendar, official_rates(), asset_id="CRYPTO:BTC-USD")
+    assert result.usd_close_fx_status.iloc[1] == "missing_cutoff"
+    assert np.isnan(result.usd_close_close.iloc[2])
+    assert result.usd_close_total_return.isna().all()
+
+
 @mock_aws
-def test_s3_pinned_candidate_dry_run_and_immutable_output():
+def test_s3_pinned_candidate_dry_run_and_immutable_output(monkeypatch):
     s3 = boto3.client("s3", region_name="us-east-1")
     bucket = "test-alpha-edge"
     s3.create_bucket(Bucket=bucket)
@@ -138,3 +182,38 @@ def test_s3_pinned_candidate_dry_run_and_immutable_output():
     assert result["manifest"] == run(*args, True)["manifest"]
     output = verified_frame(s3, bucket, result["assets"][0]["output"])
     pd.testing.assert_frame_equal(output[frame.columns], frame)
+
+    # Simulate the prior full-universe v1 manifest with a missing crypto cutoff.
+    crypto, crypto_cal = crypto_sample()
+    crypto_ref = put_parquet(s3, bucket, "market/lake_v3/silver/test/crypto.parquet", crypto)
+    crypto_cal_ref = put_parquet(s3, bucket, "market/lake_v3/silver/test/crypto-cal.parquet", crypto_cal)
+    full_plan = put_json(
+        s3,
+        bucket,
+        "market/lake_v3/silver/test/full-plan.json",
+        {
+            "assets": [
+                {"asset_id": "test", "output": source, "calendar": cal, "candidate_rows": len(frame)},
+                {
+                    "asset_id": "CRYPTO:BTC-USD",
+                    "output": crypto_ref,
+                    "calendar": crypto_cal_ref,
+                    "candidate_rows": len(crypto),
+                },
+            ]
+        },
+    )
+    boundary = builder.crypto_daily_close
+    monkeypatch.setattr(builder, "POLICY", builder.POLICY_V1)
+    monkeypatch.setattr(builder, "crypto_daily_close", lambda out, calendar, day, cal_day, close, **kw: close)
+    old = run(s3, bucket, full_plan, audit, "old-run", None, 1, True)
+    monkeypatch.setattr(builder, "POLICY", POLICY)
+    monkeypatch.setattr(builder, "crypto_daily_close", boundary)
+    new = run(s3, bucket, full_plan, audit, "new-run", None, 1, True, old["manifest"])
+    assert new["reused_asset_count"] == 1
+    assert new["rebuilt_asset_count"] == 1
+    assert new["assets"][0]["output"] == old["assets"][0]["output"]
+    assert old["assets"][1]["close"]["total_returns"] == 0
+    assert new["assets"][1]["close"]["total_returns"] == new["assets"][1]["eod"]["total_returns"] == 3
+    with pytest.raises(ValueError, match="exact pinned"):
+        run(s3, bucket, full_plan, audit, "bad-run", None, 1, False, new["manifest"])

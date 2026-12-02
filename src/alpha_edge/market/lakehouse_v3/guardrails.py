@@ -70,6 +70,7 @@ SIBLING_MODULES = (
     "fred_source_v3.py",
     "ecb_source_v3.py",
     "audit_fx_reference_sources_v3.py",
+    "build_silver_usd_v3.py",
     "national_fx_source_v3.py",
     "ingest_bronze_incremental.py",
     "build_silver_sessions_v3.py",

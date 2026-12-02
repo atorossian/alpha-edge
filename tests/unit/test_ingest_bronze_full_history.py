@@ -465,8 +465,8 @@ def test_current_universe_acquisition_and_fx_corrections_do_not_change_identity(
     root = Path(__file__).resolve().parents[2] / "data" / "universe"
     sources = {name: bronze._source_records((root / name).read_bytes(), name) for name in bronze.SOURCE_NAMES}
     universe = {row["ticker"]: row for row in sources["universe.csv"]}
-    assert len(sources["universe.csv"]) == 2207
-    assert sum(row["include"] == "1" for row in sources["universe.csv"]) == 2027
+    assert len(sources["universe.csv"]) == 2208
+    assert sum(row["include"] == "1" for row in sources["universe.csv"]) == 2028
     assert sum(row["include"] == "0" for row in sources["universe.csv"]) == 180
     by_id = {row["asset_id"]: row for row in sources["universe.csv"]}
     assert by_id["EQH0816028bb3741194"]["include"] == "0"
@@ -484,7 +484,13 @@ def test_current_universe_acquisition_and_fx_corrections_do_not_change_identity(
     assert universe["BKH"]["include"] == "1"
     assert universe["BKH"]["yahoo_ticker"] == "HZN"
     assert universe["BKH"]["asset_id"] == "EQH3ed12a76f622ff34"
-    expected = {"USD-CNY": ("CNY=X", "CNY"), "USD-BRL": ("BRL=X", "BRL"), "USD-JPY": ("JPY=X", "JPY")}
+    expected = {
+        "USD-CNY": ("CNY=X", "CNY"),
+        "USD-BRL": ("BRL=X", "BRL"),
+        "USD-JPY": ("JPY=X", "JPY"),
+        "USD-MXN": ("USDMXN=X", "MXN"),
+    }
+    assert universe["USD-MXN"]["asset_id"] == "EQHfe3deccbdb24afee"
     overrides = {row["ticker"]: row for row in sources["universe_overrides.csv"]}
     manual = {row["ticker"]: row for row in sources["universe_manual_additions.csv"]}
     for ticker, (symbol, ccy) in expected.items():
@@ -650,3 +656,72 @@ def test_eodhd_shared_ingest_resume_verify(s3_with_snapshot, monkeypatch):
 
     with pytest.raises(eodhd.EodhdSourceError, match="Missing/stale mapping"):
         bronze.ingest(s3, BUCKET, **{**options, "only": ["BTC-USD"]})
+
+
+def test_fx_audit_loads_verified_yahoo_and_eodhd_market_receipts(s3_with_snapshot, monkeypatch):
+    from alpha_edge.market import audit_fx_reference_sources_v3 as audit
+    from alpha_edge.market import eodhd_source_v3 as eodhd
+
+    s3, fingerprint = s3_with_snapshot
+    mapping = bronze._json_bytes(
+        {
+            "schema": "alpha_edge_eodhd_symbol_mapping_v1",
+            "assets": [{"asset_id": "EQH002", "yahoo_symbol": "EURUSD=X", "eodhd_symbol": "EURUSD.FOREX"}],
+        }
+    )
+    version = bronze._digest(mapping)
+    s3.put_object(Bucket=BUCKET, Key=f"{eodhd.MAPPING_ROOT}/objects/{version}.json", Body=mapping)
+    boto3.client("ssm", region_name="eu-west-1").put_parameter(
+        Name="/alpha-edge/market-data/eodhd/api-key", Value="test-token", Type="SecureString"
+    )
+
+    def acquire(asset_id, symbol, *, batch_id, **kwargs):
+        record = {"asset_id": asset_id, "yahoo_ticker": symbol, "currency_hint": "USD"}
+        frame = _fake_bars(record, batch_id)
+        frame["close"] = 1.1
+        return frame, {"source": "Yahoo mock"}
+
+    def opener(request, timeout):
+        endpoint = request.full_url.split("/api/")[1].split("/")[0]
+        rows = (
+            [
+                {
+                    "date": "2026-11-10",
+                    "open": 1.1,
+                    "high": 1.2,
+                    "low": 1.0,
+                    "close": 1.1,
+                    "adjusted_close": 1.1,
+                    "volume": 0,
+                }
+            ]
+            if endpoint == "eod"
+            else []
+        )
+        return io.BytesIO(json.dumps(rows).encode())
+
+    monkeypatch.setattr(bronze, "acquire_yahoo_bars", acquire)
+    monkeypatch.setattr(
+        bronze, "acquire_eodhd", lambda record, end, token: eodhd.acquire_eodhd(record, end, token, opener=opener)
+    )
+    for provider in ("yahoo", "eodhd"):
+        result = bronze.ingest(
+            s3,
+            BUCKET,
+            fingerprint=fingerprint,
+            run_id=f"{provider}-fx-test",
+            end="2026-11-14",
+            only=["EUR-USD"],
+            provider=provider,
+            mapping_version=version if provider == "eodhd" else None,
+            execute=True,
+            pause_seconds=0,
+        )
+        assert result["succeeded"] == 1
+    values = {}
+    for provider in ("yahoo", "eodhd"):
+        selection = audit.market_selection(s3, BUCKET, provider, f"{provider}-fx-test")
+        values[provider], ref = audit.read_market(s3, BUCKET, provider, selection, "EUR")
+        assert ref["entity_id"] == "EQH002"
+        assert ref["status"] == "available"
+    assert audit.pair_metrics(values["yahoo"], values["eodhd"])["median_abs_pct"] == 0

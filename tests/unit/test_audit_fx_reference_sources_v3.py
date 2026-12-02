@@ -88,6 +88,7 @@ def test_official_ingestion_and_comparison_s3_only(monkeypatch):
         def read_market(s3, bucket, provider, selection, currency):
             calls.append((provider, selection, currency))
             return pd.Series(dtype=float, index=pd.DatetimeIndex([], name="date")), {"status": "not_in_pinned_run"}
+
         monkeypatch.setattr(
             audit,
             "read_market",

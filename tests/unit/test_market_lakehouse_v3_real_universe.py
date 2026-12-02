@@ -24,14 +24,14 @@ def test_full_current_universe_exactly_five_files_and_membership():
     doc = build_registry(files)
     validate_registry(doc)
     counts = doc["summary"]
-    assert counts["universe_total"] == 2207
-    assert counts["included"] == 2027
+    assert counts["universe_total"] == 2208
+    assert counts["included"] == 2028
     assert counts["excluded"] == 180
-    assert counts["configured"] + counts["blocked"] == 2027
-    assert len(doc["assets"]) == 2027
+    assert counts["configured"] + counts["blocked"] == 2028
+    assert len(doc["assets"]) == 2028
     assert len(doc["excluded"]) == 180
-    assert len({a["asset_id"] for a in doc["assets"]}) == 2027
-    assert len({a["yahoo_ticker"] for a in doc["assets"]}) == 2027
+    assert len({a["asset_id"] for a in doc["assets"]}) == 2028
+    assert len({a["yahoo_ticker"] for a in doc["assets"]}) == 2028
     assert doc["refresh_tickers"] == ["HYPE-USD"]
     by_ticker = {a["ticker"]: a for a in doc["assets"]}
     assert "ROKU" not in by_ticker
@@ -52,7 +52,9 @@ def test_full_current_universe_exactly_five_files_and_membership():
         "EQH0816028bb3741194",
         "EQH5fb6456f97f402d5",
     }
-    for ticker, currency in {"USD-CNY": "CNY", "USD-BRL": "BRL", "USD-JPY": "JPY"}.items():
+    assert by_ticker["USD-MXN"]["yahoo_ticker"] == "USDMXN=X"
+    assert not by_ticker["USD-MXN"]["blockers"]
+    for ticker, currency in {"USD-CNY": "CNY", "USD-BRL": "BRL", "USD-JPY": "JPY", "USD-MXN": "MXN"}.items():
         assert by_ticker[ticker]["currency"] == currency
         assert "missing_or_invalid_quote_currency" not in by_ticker[ticker]["blockers"]
     assert {a["currency"] for a in doc["assets"] if a["currency"]} == {"USD", "EUR", "BRL", "MXN", "CNY", "JPY"}

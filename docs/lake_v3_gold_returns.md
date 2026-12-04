@@ -49,3 +49,27 @@ can be retried. All data I/O is in memory. Candidate manifests deliberately
 remain non-production, with observation timing unverified. Real-data
 independent verification and release approval remain separate gates. No
 active pointer or production consumer is changed.
+
+## Independent financial acceptance
+
+The audit reads the exact Gold manifest, its pinned Silver USD manifest,
+every selected Gold and Silver object, and the original session-calendar
+object. It validates checksums, identity, counts, unchanged source fields,
+calendar gaps, independently recomputed endpoint wealth returns, log returns,
+FX translation, review flags, USD adjusted OHLC and total-return segment
+continuity. It does not import the Gold builder. Any failure blocks release;
+manual gap repairs are reported separately for review.
+
+```bash
+poetry run python -m alpha_edge.market.audit_gold_returns_v3 \
+  --gold-run aea96-gold-full-universe-20261203 \
+  --manifest-sha256 e49dcc752fe738ebf3d7a8970bcf8204c177f670cc94265757ac7f23b4d71851 \
+  --audit-run aea96-gold-acceptance-20261204 --workers 4
+```
+
+The default is read-only. Add `--execute` to record an immutable acceptance
+receipt under `gold/return_acceptance_audits/v1`. The receipt is evidence,
+not an approval, and neither a failed audit nor a passed subset can authorize
+release. A full pass, CI, independent review and a separately approved release
+are required. The existing active production version remains untouched; any
+future pointer change must retain its previous target for rollback.

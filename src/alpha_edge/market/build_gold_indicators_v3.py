@@ -11,6 +11,7 @@ import boto3
 import pandas as pd
 
 from alpha_edge.market.audit_gold_returns_v3 import AUDIT_SCOPE, GOLD_SCOPE
+from alpha_edge.market.gold_indicator_acceptance_v3 import inspect_asset
 from alpha_edge.market.gold_indicators_v3 import INDICATOR_COLUMNS, PREFIX, SCHEMA, build_indicators
 from alpha_edge.market.lakehouse_v3.storage import (
     ROOT,
@@ -85,7 +86,27 @@ def _accepted_assets(s3, bucket, gold_ref, audit_ref):
     return assets
 
 
-def run(s3, bucket, run_id, only=None, workers=4, execute=False, *, gold_ref=None, audit_ref=None):
+def previous_assets(s3, bucket, ref, gold_ref, audit_ref):
+    doc = json.loads(verified_bytes(s3, bucket, ref))
+    root = f"{SCOPE}/runs/{check_id(doc['run_id'])}"
+    assets = _population(doc["assets"])
+    if (
+        ref["key"] != f"{root}/manifest.json"
+        or doc.get("schema") != SCHEMA
+        or doc.get("gold") != gold_ref
+        or doc.get("acceptance") != audit_ref
+        or doc.get("production_eligible") is not False
+        or doc.get("observation_time_verified") is not False
+        or doc.get("price_basis") != "causal_eod_total_return_index_100"
+        or set(doc["selected"]) != set(assets)
+        or len(doc["selected"]) != len(assets)
+        or any(not a["output"]["key"].startswith(root + "/objects/") for a in assets.values())
+    ):
+        raise ValueError("Invalid previous candidate lineage")
+    return assets
+
+
+def run(s3, bucket, run_id, only=None, workers=4, execute=False, *, gold_ref=None, audit_ref=None, previous_ref=None):
     """Default to the approved snapshot; explicit references support pinned replays/tests."""
     check_id(run_id)
     if not 1 <= workers <= 16:
@@ -96,6 +117,9 @@ def run(s3, bucket, run_id, only=None, workers=4, execute=False, *, gold_ref=Non
     if only and (len(only) != len(set(only)) or not set(only) <= set(assets)):
         raise ValueError("Invalid indicator asset selection")
     selected = sorted(only or assets)
+    previous = previous_assets(s3, bucket, previous_ref, gold_ref, audit_ref) if previous_ref else {}
+    if previous_ref and not set(selected) <= set(previous):
+        raise ValueError("Previous candidate does not cover selected assets")
     root = f"{SCOPE}/runs/{run_id}"
     config = {
         "schema": SCHEMA,
@@ -108,6 +132,9 @@ def run(s3, bucket, run_id, only=None, workers=4, execute=False, *, gold_ref=Non
         "production_eligible": False,
         "observation_time_verified": False,
     }
+    if previous_ref:
+        config["previous_candidate"] = previous_ref
+        config["bollinger_method"] = "centered_window_v2"
 
     def save(key, payload, content_type):
         return put_immutable(s3, bucket, key, payload, content_type=content_type, scope=SCOPE)
@@ -120,6 +147,28 @@ def run(s3, bucket, run_id, only=None, workers=4, execute=False, *, gold_ref=Non
         source = verified_frame(s3, bucket, asset["output"])
         if len(source) != asset["rows"] or not source.asset_id.eq(aid).all():
             raise ValueError(f"Gold identity or row count mismatch: {aid}")
+        if previous_ref:
+            old = previous[aid]
+            if (
+                old["source"] != asset["output"]
+                or old["calendar"] != asset["calendar"]
+                or old["source_rows"] != len(source)
+            ):
+                raise ValueError(f"Previous candidate asset lineage mismatch: {aid}")
+            old_frame = verified_frame(s3, bucket, old["output"])
+            checked = inspect_asset(source, old_frame)
+            checked.update(source_rows=len(source), excluded_non_session_rows=len(source) - checked["rows"])
+            fields = (
+                "source_rows",
+                "rows",
+                "excluded_non_session_rows",
+                "held_rows",
+                "segments",
+                "accepted_return_count",
+                "indicator_counts",
+            )
+            if not checked["failures"] and all(checked.get(k) == old.get(k) for k in fields):
+                return {**old, "reused": True}
         result = build_indicators(source)
         expected = source.loc[source.candidate_expected_session.eq(True)].reset_index(drop=True)
         if len(result) != len(expected) or not result.asset_id.eq(aid).all():
@@ -144,6 +193,11 @@ def run(s3, bucket, run_id, only=None, workers=4, execute=False, *, gold_ref=Non
             "accepted_return_count": accepted_count,
             "indicator_counts": {c: int(result[c].count()) for c in INDICATOR_COLUMNS},
         }
+        if previous_ref:
+            checked = inspect_asset(source, result)
+            if checked["failures"] or checked.get("indicator_counts") != report["indicator_counts"]:
+                raise ValueError(f"Corrected indicator verification failed: {aid}: {checked['failures']}")
+            report["reused"] = False
         if execute:
             payload = parquet_bytes(result)
             report["output"] = save(
@@ -179,6 +233,9 @@ def run(s3, bucket, run_id, only=None, workers=4, execute=False, *, gold_ref=Non
         "indicator_counts": dict(totals),
         "assets": reports,
     }
+    if previous_ref:
+        doc["reused_assets"] = sum(r["reused"] for r in reports)
+        doc["rebuilt_assets"] = [r["asset_id"] for r in reports if not r["reused"]]
     if execute:
         doc["manifest"] = save(f"{root}/manifest.json", json_bytes(doc), "application/json")
     return doc
@@ -192,9 +249,24 @@ def main():
     parser.add_argument("--only", action="append", help="Canonical asset ID; repeat for a pilot")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--execute", action="store_true", help="Write immutable candidate, otherwise read-only")
+    parser.add_argument("--previous-run", help="Reuse verified objects from a previous candidate")
+    parser.add_argument("--previous-sha256")
     args = parser.parse_args()
+    if bool(args.previous_run) != bool(args.previous_sha256):
+        parser.error("--previous-run and --previous-sha256 must be supplied together")
+    previous_ref = (
+        {"key": f"{SCOPE}/runs/{check_id(args.previous_run)}/manifest.json", "sha256": args.previous_sha256}
+        if args.previous_run
+        else None
+    )
     doc = run(
-        boto3.client("s3", region_name=args.region), args.bucket, args.run_id, args.only, args.workers, args.execute
+        boto3.client("s3", region_name=args.region),
+        args.bucket,
+        args.run_id,
+        args.only,
+        args.workers,
+        args.execute,
+        previous_ref=previous_ref,
     )
     print(json.dumps({**doc, "assets": doc["assets"] if len(doc["assets"]) <= 15 else None}, indent=2))
 

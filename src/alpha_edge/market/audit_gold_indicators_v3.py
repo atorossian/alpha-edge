@@ -9,7 +9,13 @@ from concurrent.futures import ThreadPoolExecutor
 
 import boto3
 
-from alpha_edge.market.build_gold_indicators_v3 import ACCEPTED_AUDIT, ACCEPTED_GOLD, SCOPE, _accepted_assets
+from alpha_edge.market.build_gold_indicators_v3 import (
+    ACCEPTED_AUDIT,
+    ACCEPTED_GOLD,
+    SCOPE,
+    _accepted_assets,
+    previous_assets,
+)
 from alpha_edge.market.gold_indicator_acceptance_v3 import inspect_asset
 from alpha_edge.market.lakehouse_v3.storage import (
     ROOT,
@@ -58,6 +64,16 @@ def run(s3, bucket, indicator_ref, audit_run, workers=4, execute=False, *, gold_
         totals.update(asset["indicator_counts"])
     if doc["indicator_counts"] != dict(totals) or any(doc[c] != sum(a[c] for a in assets.values()) for c in COUNTS):
         raise ValueError("Candidate manifest totals do not reconcile")
+    previous_ref = doc.get("previous_candidate")
+    previous = previous_assets(s3, bucket, previous_ref, gold_ref, acceptance_ref) if previous_ref else {}
+    if previous_ref and (
+        not set(assets) <= set(previous)
+        or doc.get("bollinger_method") != "centered_window_v2"
+        or any(type(a.get("reused")) is not bool for a in assets.values())
+        or doc.get("reused_assets") != sum(a["reused"] for a in assets.values())
+        or doc.get("rebuilt_assets") != sorted(aid for aid, a in assets.items() if not a["reused"])
+    ):
+        raise ValueError("Invalid repair lineage or counts")
 
     def process(aid):
         asset, upstream = assets[aid], gold[aid]
@@ -65,7 +81,8 @@ def run(s3, bucket, indicator_ref, audit_run, workers=4, execute=False, *, gold_
             asset["source"] != upstream["output"]
             or asset["calendar"] != upstream["calendar"]
             or asset["source_rows"] != upstream["rows"]
-            or not asset["output"]["key"].startswith(root + "/objects/")
+            or (asset.get("reused") is True and (aid not in previous or asset["output"] != previous[aid]["output"]))
+            or (asset.get("reused") is not True and not asset["output"]["key"].startswith(root + "/objects/"))
         ):
             raise ValueError(f"Candidate asset lineage mismatch: {aid}")
         source = verified_frame(s3, bucket, upstream["output"])

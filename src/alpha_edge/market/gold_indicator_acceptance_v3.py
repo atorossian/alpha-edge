@@ -64,11 +64,24 @@ def _segment_reference(bars, returns, annualization):
         rsi = 100 - 100 / (1 + gain / loss)
         rsi[(gain == 0) & (loss == 0)] = 50
         out["rsi_14"] = rsi
-        mid = out["sma_20"]
-        sd = _rolling(c, 20, lambda x, axis: np.std(x, axis=axis, ddof=1))
-        upper, lower = mid + 2 * sd, mid - 2 * sd
-        out.update(bb_mid_20=mid, bb_upper_20=upper, bb_lower_20=lower, bb_width_20=(upper - lower) / mid)
-        out["bb_pct_b_20"] = np.divide(c - lower, upper - lower, out=np.full(len(c), np.nan), where=upper != lower)
+        for name in ("bb_mid_20", "bb_upper_20", "bb_lower_20", "bb_width_20", "bb_pct_b_20"):
+            out[name] = np.full(len(c), np.nan)
+        if len(c) >= 20:
+            windows = sliding_window_view(c, 20)
+            # Independent reference: translate by the first value, not the last.
+            shifted = windows - windows[:, :1]
+            avg = shifted.mean(axis=1)
+            sd = shifted.std(axis=1, ddof=1)
+            flat = np.ptp(windows, axis=1) == 0
+            sd[flat] = 0.0
+            mid = windows[:, 0] + avg
+            out["bb_mid_20"][19:] = mid
+            out["bb_upper_20"][19:] = mid + 2 * sd
+            out["bb_lower_20"][19:] = mid - 2 * sd
+            out["bb_width_20"][19:] = 4 * sd / mid
+            out["bb_pct_b_20"][19:] = 0.5 + np.divide(
+                shifted[:, -1] - avg, 4 * sd, out=np.full(len(sd), np.nan), where=sd > 0
+            )
     macd = _ewm(c, 2 / 13, 12) - _ewm(c, 2 / 27, 26)
     signal = _ewm(macd, 2 / 10, 9)
     out.update(macd=macd, macd_signal=signal, macd_hist=macd - signal)

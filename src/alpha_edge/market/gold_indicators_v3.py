@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+from numpy.lib.stride_tricks import sliding_window_view
 
 from alpha_edge.market.indicator_calculations import compute_market_indicators_for_asset
 
@@ -52,6 +53,28 @@ INDICATOR_COLUMNS = (
     "macd_hist",
     "n_obs_asset",
 )
+
+
+def _stable_bollinger(close):
+    """Center each independent 20-session window before variance and %B."""
+    c = np.asarray(close, dtype=float)
+    out = {
+        name: np.full(len(c), np.nan)
+        for name in ("bb_mid_20", "bb_upper_20", "bb_lower_20", "bb_width_20", "bb_pct_b_20")
+    }
+    if len(c) < 20:
+        return out
+    windows = sliding_window_view(c, 20)
+    delta = windows - windows[:, -1:]
+    mean = delta.mean(axis=1)
+    sd = np.sqrt(np.sum((delta - mean[:, None]) ** 2, axis=1) / 19)
+    mid = c[19:] + mean
+    out["bb_mid_20"][19:] = mid
+    out["bb_upper_20"][19:] = mid + 2 * sd
+    out["bb_lower_20"][19:] = mid - 2 * sd
+    out["bb_width_20"][19:] = 4 * sd / mid
+    out["bb_pct_b_20"][19:] = 0.5 - np.divide(mean, 4 * sd, out=np.full(len(sd), np.nan), where=sd > 0)
+    return out
 
 
 def build_indicators(frame: pd.DataFrame) -> pd.DataFrame:
@@ -109,6 +132,10 @@ def build_indicators(frame: pd.DataFrame) -> pd.DataFrame:
         bars["ticker"] = f.provider_symbol.loc[indices]
         returns = bars[["date", "asset_id"]].assign(ret_log_close_adjusted_usd=r)
         result = compute_market_indicators_for_asset(bars, returns, annualization_days=annualization)
+        # Avoid accumulating rolling-variance rounding error across large price
+        # moves; exactly flat windows have zero width and undefined %B.
+        for name, values in _stable_bollinger(chain).items():
+            result[name] = values
         # Aggregate the accepted log returns directly instead of deriving new
         # returns from the rebased price path.
         for n in (5, 20, 60):

@@ -106,6 +106,35 @@ Add `--execute` to record the immutable receipt at
 A subset receipt is not full-universe acceptance; neither kind of receipt
 changes production eligibility. A failing audit exits nonzero.
 
+## Bollinger numerical correction and immutable reuse
+
+The initial full-universe audit reported 3,241 %B discrepancies across 14
+assets. The read-only diagnostic reproduced 3,236 exactly flat windows
+where the candidate correctly returned null, and five non-flat HKD windows
+with rolling floating-point variance error. The centered-window formulation
+uses sample variance (ddof=1), computes %B without subtracting nearly
+identical band levels, and explicitly treats a constant window as zero width
+with undefined %B. The independent audit centers on a different window
+endpoint; numerical acceptance tolerances are unchanged.
+
+Repair the existing candidate using a new run ID:
+
+```bash
+poetry run python -m alpha_edge.market.build_gold_indicators_v3 \
+  --bucket alpha-edge-algo --run-id aea97-indicators-repaired-20261204 \
+  --previous-run aea97-indicators-full-universe-20261204 \
+  --previous-sha256 c9cc248fc8c8891e38e2ecbdc95a7123f3dca5dd8d6df7d6b7ec5c1c99f10a09 \
+  --workers 4 --execute
+```
+
+The repair checks every prior object against the corrected independent
+reference and reuses those passing all values and coverage counts. Only
+failing assets are rebuilt and checked before writing. The new manifest
+pins the original candidate and records reused/rebuilt assets; the readback
+audit verifies the parent reference for every reused object. No old object,
+upstream return, or prior receipt is overwritten. Audit the new manifest
+independently before acceptance.
+
 ## Next delivery gates
 
 The pure transform and reference tests are step 1; the S3-only builder and

@@ -82,11 +82,36 @@ Retry the same configuration to reuse identical objects; changing the
 selection under the same run ID fails. All data I/O is S3-only and in memory,
 with bounded worker concurrency. No production pointers are touched.
 
+## Independent numerical readback (step 3)
+
+The audit reads the exact candidate manifest and both pinned AEA-96 references,
+verifies all referenced output and source bytes, then independently reconstructs
+the continuous segments, causal OHLC, all rolling windows and recursive
+indicators using NumPy window reductions and explicit EMA recurrences. It does
+not invoke the indicator builder or recalculate the upstream financial returns.
+Null masks and identity, dates, eligibility and accepted returns must match;
+numeric comparisons use relative tolerance 1e-7 and absolute tolerance 1e-8.
+Per-asset and aggregate manifest counts must reconcile.
+
+```bash
+poetry run python -m alpha_edge.market.audit_gold_indicators_v3 \
+  --bucket alpha-edge-algo \
+  --indicator-run aea97-indicators-pilot-20261204 \
+  --manifest-sha256 7252507f1cf26b7e6bde5346ac1c0c853007d0d96f4bcdc74e57c2bb7079bed4 \
+  --audit-run aea97-indicators-pilot-audit-20261204 --workers 2
+```
+
+Add `--execute` to record the immutable receipt at
+`market/lake_v3/gold/indicator_acceptance_audits/v1/runs/<audit-run>/manifest.json`.
+A subset receipt is not full-universe acceptance; neither kind of receipt
+changes production eligibility. A failing audit exits nonzero.
+
 ## Next delivery gates
 
 The pure transform and reference tests are step 1; the S3-only builder and
-exact acceptance receipt verification are step 2. Independent real-data audit,
-invalidation and replay tests remain separate steps. When a historical accepted return changes,
+exact acceptance receipt verification are step 2. The independent audit is
+implemented for step 3; live readback and full-universe execution still require
+evidence. Invalidation and replay tests remain separate steps. When a historical accepted return changes,
 the causal index changes from that observation to the segment end; recompute
 the affected segment, including EMA/MACD and RSI recursive state. A changed
 segment boundary may affect both adjacent segments. No changes to Bronze,

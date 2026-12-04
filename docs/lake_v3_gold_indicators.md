@@ -1,0 +1,65 @@
+# Gold indicator methodology (AEA-97, candidate v1)
+
+## Accepted input
+
+Consume the accepted AEA-96 Gold candidate `aea96-gold-full-universe-20261203`,
+manifest SHA-256 `e49dcc752fe738ebf3d7a8970bcf8204c177f670cc94265757ac7f23b4d71851`.
+The independent AEA-96 audit accepted 2,028 assets and 12,879,358 rows, with
+documented manual gap boundaries. Do not recalculate daily returns or reopen
+financial acceptance. The future S3 builder must pin the exact accepted Gold
+manifest and receipt and verify the referenced bytes and asset coverage.
+
+Use the common EOD USD total log return, preserving the original field as
+`gold_total_log_return_1d`. This is a historical valuation candidate, not an
+intraday execution return or a certified point-in-time input. Availability is
+explicitly unknown until AEA-112; retain the inherited valuation cutoff
+separately. No production eligibility or consumer cutover is implied.
+
+## Canonical causal basis
+
+Within each eligible, continuous segment, start the index at 100 and multiply
+by `exp(accepted_log_return)` for each successive expected session. Scale
+the corresponding Gold segment-adjusted OHLC by the ratio of index close to
+same-row adjusted close. These OHLC values are **index points**, not USD quotes;
+ratios are invariant to a future retrospective anchor change. Do not use the
+latest continuous segment alone or construct missing open/high/low from close.
+
+Exclude unexpected sessions from the indicator table. Retain every expected
+physical row, including held rows, with null indicators where no eligible
+OHLC exists. Null daily returns or changed upstream segment identity restart
+the indicator window; no bridge across missing sessions, quarantines or holds.
+The first index observation is an anchor, not a zero return. A valid accepted
+return that cannot be used within a continuous indicator window remains in
+the original Gold-return column, but is null in the window's `ret_log_1d`.
+
+## Indicators
+
+Reuse the existing market indicator engine, with strict upstream OHLC and
+explicit segment resets. The windows are expected-session counts, not calendar
+days. All rolling windows require a full valid lookback.
+
+| Indicator | Definition |
+| --- | --- |
+| SMA / distance | 20, 50, 200 observations; close / SMA - 1 |
+| Momentum | Sum of 5, 20, 60 accepted daily total log returns |
+| Volatility | Sample standard deviation (ddof=1) of 20/60 daily log returns; annualized by sqrt(252), or sqrt(365) for crypto |
+| RSI | 14-session exponentially smoothed gains/losses (alpha=1/14, adjust=False); 100 for zero losses and positive gains; 50 for flat windows |
+| MACD | EMA(12) minus EMA(26), EMA(9) signal, histogram; adjust=False, full warm-up |
+| Bollinger | 20-session SMA +/- two sample standard deviations; width / SMA and percent B |
+| True range / ATR | Max(high-low, abs(high-prev close), abs(low-prev close)); first segment bar high-low; simple ATR(14/20), ATR / close |
+| High / low / drawdown | 20, 60, 252 rolling close extrema; close / rolling maximum - 1 |
+
+Absolute moving averages, Bollinger levels, MACD, ATR and extrema are index
+points; ratio indicators are dimensionless. Recursive state restarts only
+at segment boundaries. Computation timestamps are not emitted by the pure
+transform, ensuring deterministic output.
+
+## Next delivery gates
+
+The pure transform and reference tests are step 1. S3-only builder, exact
+acceptance receipt verification, independent real-data audit, invalidation and
+replay tests remain separate steps. When a historical accepted return changes,
+the causal index changes from that observation to the segment end; recompute
+the affected segment, including EMA/MACD and RSI recursive state. A changed
+segment boundary may affect both adjacent segments. No changes to Bronze,
+Silver, accepted AEA-96 objects or production consumers.

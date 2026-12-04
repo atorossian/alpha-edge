@@ -34,7 +34,9 @@ class GoldIndicatorsTests(unittest.TestCase):
         self.assertTrue(result.sma_200.iloc[:199].isna().all())
         self.assertTrue(result.ret_log_60d.iloc[:60].isna().all())
         self.assertTrue(result.available_at_utc.isna().all())
-        pd.testing.assert_series_equal(result.gold_total_log_return_1d, f[PREFIX + "total_log_return"], check_names=False)
+        pd.testing.assert_series_equal(
+            result.gold_total_log_return_1d, f[PREFIX + "total_log_return"], check_names=False
+        )
 
     def test_future_anchor_does_not_change_history(self):
         f = sample()

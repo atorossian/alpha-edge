@@ -4,10 +4,11 @@
 
 Consume the accepted AEA-96 Gold candidate `aea96-gold-full-universe-20261203`,
 manifest SHA-256 `e49dcc752fe738ebf3d7a8970bcf8204c177f670cc94265757ac7f23b4d71851`.
-The independent AEA-96 audit accepted 2,028 assets and 12,879,358 rows, with
+The independent AEA-96 audit `aea96-gold-acceptance-20261204`, receipt SHA-256
+`13fe4f92ff5b736a90155efdde25cb1c34d04b193d79aafd569fd5005d02147d`, accepted 2,028 assets and 12,879,358 rows, with
 documented manual gap boundaries. Do not recalculate daily returns or reopen
-financial acceptance. The future S3 builder must pin the exact accepted Gold
-manifest and receipt and verify the referenced bytes and asset coverage.
+financial acceptance. The S3 builder pins the exact accepted Gold
+manifest and receipt and verifies the referenced bytes and asset coverage.
 
 Use the common EOD USD total log return, preserving the original field as
 `gold_total_log_return_1d`. This is a historical valuation candidate, not an
@@ -54,11 +55,38 @@ points; ratio indicators are dimensionless. Recursive state restarts only
 at segment boundaries. Computation timestamps are not emitted by the pure
 transform, ensuring deterministic output.
 
+## S3 candidate builder (step 2)
+
+The default CLI pins the two approved AEA-96 references above, checks the
+passing full-universe receipt, reconciles asset identities, row counts and
+reported return counts, then reads checksum-verified Gold objects. It never
+reruns the financial return audit. Every expected physical session is retained,
+including held rows. The manifest reconciles source rows, excluded unexpected
+sessions, indicator rows, held rows, segment counts and populated indicators.
+
+Run a read-only pilot:
+
+```bash
+poetry run python -m alpha_edge.market.build_gold_indicators_v3 \
+  --bucket alpha-edge-algo --run-id aea97-indicators-pilot-20261204 \
+  --only EQH1ef5845b5bfba875 --only CRYPTO:BTC-USD --workers 2
+```
+
+Add `--execute` to persist the identical candidate configuration. Omit both
+`--only` arguments and choose a new run ID for a full-universe run. Outputs
+are immutable content-addressed Parquet in
+`market/lake_v3/gold/indicator_candidates/v1/runs/<run-id>/objects/`;
+the final manifest is written only after all selected assets succeed. Failed
+runs can leave immutable candidate objects but cannot publish a manifest.
+Retry the same configuration to reuse identical objects; changing the
+selection under the same run ID fails. All data I/O is S3-only and in memory,
+with bounded worker concurrency. No production pointers are touched.
+
 ## Next delivery gates
 
-The pure transform and reference tests are step 1. S3-only builder, exact
-acceptance receipt verification, independent real-data audit, invalidation and
-replay tests remain separate steps. When a historical accepted return changes,
+The pure transform and reference tests are step 1; the S3-only builder and
+exact acceptance receipt verification are step 2. Independent real-data audit,
+invalidation and replay tests remain separate steps. When a historical accepted return changes,
 the causal index changes from that observation to the segment end; recompute
 the affected segment, including EMA/MACD and RSI recursive state. A changed
 segment boundary may affect both adjacent segments. No changes to Bronze,

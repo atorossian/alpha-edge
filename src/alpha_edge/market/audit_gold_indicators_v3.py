@@ -10,13 +10,14 @@ from concurrent.futures import ThreadPoolExecutor
 import boto3
 
 from alpha_edge.market.build_gold_indicators_v3 import (
-    ACCEPTED_AUDIT,
-    ACCEPTED_GOLD,
     SCOPE,
     _accepted_assets,
+    accepted_previous,
     previous_assets,
+    same_dependencies,
 )
 from alpha_edge.market.gold_indicator_acceptance_v3 import inspect_asset
+from alpha_edge.market.gold_indicators_v3 import PREFIX
 from alpha_edge.market.lakehouse_v3.storage import (
     ROOT,
     check_id,
@@ -34,10 +35,10 @@ def run(s3, bucket, indicator_ref, audit_run, workers=4, execute=False, *, gold_
     check_id(audit_run)
     if not 1 <= workers <= 16:
         raise ValueError("workers must be between 1 and 16")
-    gold_ref = ACCEPTED_GOLD if gold_ref is None else gold_ref
-    acceptance_ref = ACCEPTED_AUDIT if acceptance_ref is None else acceptance_ref
-    gold = _accepted_assets(s3, bucket, gold_ref, acceptance_ref)
     doc = json.loads(verified_bytes(s3, bucket, indicator_ref))
+    gold_ref = doc["gold"] if gold_ref is None else gold_ref
+    acceptance_ref = doc["acceptance"] if acceptance_ref is None else acceptance_ref
+    gold = _accepted_assets(s3, bucket, gold_ref, acceptance_ref)
     assets = {a["asset_id"]: a for a in doc["assets"]}
     selected = doc["selected"]
     root = f"{SCOPE}/runs/{check_id(doc['run_id'])}"
@@ -65,15 +66,30 @@ def run(s3, bucket, indicator_ref, audit_run, workers=4, execute=False, *, gold_
     if doc["indicator_counts"] != dict(totals) or any(doc[c] != sum(a[c] for a in assets.values()) for c in COUNTS):
         raise ValueError("Candidate manifest totals do not reconcile")
     previous_ref = doc.get("previous_candidate")
-    previous = previous_assets(s3, bucket, previous_ref, gold_ref, acceptance_ref) if previous_ref else {}
+    replay_receipt = doc.get("replay_receipt")
+    if replay_receipt and not previous_ref:
+        raise ValueError("Replay has no prior candidate")
+    previous = (
+        accepted_previous(s3, bucket, previous_ref, replay_receipt)
+        if replay_receipt
+        else previous_assets(s3, bucket, previous_ref, gold_ref, acceptance_ref)
+        if previous_ref
+        else {}
+    )
     if previous_ref and (
-        not set(assets) <= set(previous)
+        (not replay_receipt and not set(assets) <= set(previous))
         or doc.get("bollinger_method") != "centered_window_v2"
         or any(type(a.get("reused")) is not bool for a in assets.values())
         or doc.get("reused_assets") != sum(a["reused"] for a in assets.values())
         or doc.get("rebuilt_assets") != sorted(aid for aid, a in assets.items() if not a["reused"])
     ):
         raise ValueError("Invalid repair lineage or counts")
+    if replay_receipt and (
+        doc.get("removed_assets") != sorted(set(previous) - set(gold))
+        or any(doc.get(k) != sum(a[k] for a in assets.values()) for k in ("reused_segments", "rebuilt_segments"))
+        or any(a["reused_segments"] + a["rebuilt_segments"] != a["segments"] for a in assets.values())
+    ):
+        raise ValueError("Invalid replay counts")
 
     def process(aid):
         asset, upstream = assets[aid], gold[aid]
@@ -82,6 +98,7 @@ def run(s3, bucket, indicator_ref, audit_run, workers=4, execute=False, *, gold_
             or asset["calendar"] != upstream["calendar"]
             or asset["source_rows"] != upstream["rows"]
             or (asset.get("reused") is True and (aid not in previous or asset["output"] != previous[aid]["output"]))
+            or (replay_receipt and asset.get("reused") is True and not same_dependencies(previous[aid], upstream))
             or (asset.get("reused") is not True and not asset["output"]["key"].startswith(root + "/objects/"))
         ):
             raise ValueError(f"Candidate asset lineage mismatch: {aid}")
@@ -91,6 +108,8 @@ def run(s3, bucket, indicator_ref, audit_run, workers=4, execute=False, *, gold_
             raise ValueError(f"Gold source identity or row count mismatch: {aid}")
         report = inspect_asset(source, output)
         report.update(source_rows=len(source), excluded_non_session_rows=len(source) - report["rows"])
+        if report.get("accepted_return_count") != upstream["return_counts"][PREFIX + "total_log_return"]:
+            report["failures"]["accepted_return_count"] = 1
         for field in (*COUNTS, "indicator_counts"):
             if report.get(field) != asset[field]:
                 report["failures"][f"manifest_{field}"] = 1

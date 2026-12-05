@@ -135,13 +135,55 @@ audit verifies the parent reference for every reused object. No old object,
 upstream return, or prior receipt is overwritten. Audit the new manifest
 independently before acceptance.
 
-## Next delivery gates
+## Accepted historical baseline (2026-12-05)
 
-The pure transform and reference tests are step 1; the S3-only builder and
-exact acceptance receipt verification are step 2. The independent audit is
-implemented for step 3; live readback and full-universe execution still require
-evidence. Invalidation and replay tests remain separate steps. When a historical accepted return changes,
-the causal index changes from that observation to the segment end; recompute
-the affected segment, including EMA/MACD and RSI recursive state. A changed
-segment boundary may affect both adjacent segments. No changes to Bronze,
-Silver, accepted AEA-96 objects or production consumers.
+The repaired full-universe candidate `aea97-indicators-repaired-20261204`,
+SHA-256 `516b8d69b6b32e01e84dda76b7fffc8f6e64daaf9e4f3d4769a639f551308f1f`,
+reuses 2,027 assets and rebuilds HKD only. Independent numerical readback
+`aea97-indicators-final-audit-20261205`, SHA-256
+`2fae3138f9477b643357f8f097b635a56c8672c63d0720c8a4e53091f7857ed2`,
+passes 2,028/2,028 assets and 12,866,174 rows with zero failures. This is
+candidate acceptance, not production release.
+
+## Dependency-aware snapshot replay (step 5)
+
+Replay requires a checksum-pinned previous indicator manifest and passing
+full-universe indicator receipt, together with a separately accepted Gold
+return manifest and its passing full-universe receipt. Identical source
+checksums, calendar references, row and return counts permit whole-object
+reuse, even if the new Gold object has a different key. Changed assets are
+read from S3; each current continuous segment is matched to the previous
+segment by its anchor, exact ordered dates and all indicator input columns.
+Only identical segments reuse their indicator values. The new row metadata
+always comes from the new source. Changed or extended segments recompute
+from the anchor rather than a fixed trailing lookback because cumulative
+returns, EMA/MACD and RSI are recursive. Gap repairs can merge or split
+segments. New assets build from scratch; removed assets are recorded and
+omitted. Unchanged segments are never carried across an altered boundary.
+
+The conservative recalculation unit is the complete affected segment, not
+an approximate rolling-window cutoff or a truncated recursive state. The
+new asset object is immutable; all rebuilt assets pass independent numerical
+verification before publication. A separate readback audit verifies the
+replay lineage and all persisted values. Successive accepted replay manifests
+can themselves become the next baseline. AEA-100 owns daily orchestration
+and upstream snapshot generation, not this dependency policy.
+
+Read-only no-change replay pilot against the accepted baseline:
+
+```bash
+poetry run python -m alpha_edge.market.build_gold_indicators_v3 \
+  --bucket alpha-edge-algo --run-id aea97-replay-pilot-20261205 \
+  --previous-run aea97-indicators-repaired-20261204 \
+  --previous-sha256 516b8d69b6b32e01e84dda76b7fffc8f6e64daaf9e4f3d4769a639f551308f1f \
+  --previous-audit-run aea97-indicators-final-audit-20261205 \
+  --previous-audit-sha256 2fae3138f9477b643357f8f097b635a56c8672c63d0720c8a4e53091f7857ed2 \
+  --only EQH1ef5845b5bfba875 --only CRYPTO:BTC-USD --workers 2
+```
+
+For new accepted Gold inputs, supply `--gold-run`, `--gold-sha256`,
+`--gold-audit-run`, `--gold-audit-sha256` together; omit `--only` for the
+full population and use a new run ID. `--execute` writes only candidate
+objects and the final manifest. The audit resolves Gold and acceptance
+references from the checksum-pinned new indicator manifest. No changes to
+Bronze, Silver, accepted AEA-96 objects or production consumers.

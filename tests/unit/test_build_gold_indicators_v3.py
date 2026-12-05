@@ -12,18 +12,21 @@ from alpha_edge.market.lakehouse_v3.storage import LakehouseError, put_json, put
 from test_gold_indicators_v3 import sample
 
 
-def fixture(s3, bucket, *, audit_changes=None):
-    s3.create_bucket(Bucket=bucket)
+def fixture(s3, bucket, *, audit_changes=None, version="test", transform=None, create_bucket=True):
+    if create_bucket:
+        s3.create_bucket(Bucket=bucket)
     assets = []
     reports = []
     totals = Counter()
-    root = f"{GOLD_SCOPE}/runs/test-gold"
+    root = f"{GOLD_SCOPE}/runs/{version}-gold"
     for aid in ("EQHtest", "CRYPTO:BTC-USD"):
         frame = sample(asset=aid)
         frame.loc[10, "candidate_expected_session"] = False
         frame.loc[10:11, PREFIX + "total_log_return"] = float("nan")
         frame.loc[50, "historical_quarantine"] = True
         frame.loc[50:51, PREFIX + "total_log_return"] = float("nan")
+        if transform is not None:
+            frame = transform(frame)
         output = put_parquet(s3, bucket, f"{root}/objects/{len(assets)}/gold.parquet", frame)
         counts = {PREFIX + "total_log_return": int(frame[PREFIX + "total_log_return"].count())}
         assets.append({"asset_id": aid, "output": output, "calendar": {}, "rows": len(frame), "return_counts": counts})
@@ -46,7 +49,7 @@ def fixture(s3, bucket, *, audit_changes=None):
     audit = put_json(
         s3,
         bucket,
-        f"{AUDIT_SCOPE}/runs/test-audit/manifest.json",
+        f"{AUDIT_SCOPE}/runs/{version}-audit/manifest.json",
         {
             "schema": "alpha_edge_gold_return_acceptance_v1",
             **eligibility,

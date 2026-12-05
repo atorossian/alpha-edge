@@ -77,7 +77,7 @@ def _stable_bollinger(close):
     return out
 
 
-def build_indicators(frame: pd.DataFrame) -> pd.DataFrame:
+def build_indicators(frame: pd.DataFrame, *, prior_source=None, prior_output=None, replay_stats=None) -> pd.DataFrame:
     """Consume one asset with its already validated Gold EOD total log returns.
 
     Prices are forward-chained index points (100 at each valid segment start).
@@ -117,8 +117,45 @@ def build_indicators(frame: pd.DataFrame) -> pd.DataFrame:
     base["observation_time_verified"] = False
     base["production_eligible"] = False
     base["indicator_segment_start"] = pd.NaT
+    # A complete segment is the smallest safely reusable unit: recursive
+    # indicators and the normalized price index depend on its anchor.
+    old_segments = {}
+    old_inputs = None
+    dependencies = [
+        "asset_id",
+        "provider_symbol",
+        "historical_quarantine",
+        PREFIX + "total_log_return",
+        PREFIX + "segment_id",
+        *[PREFIX + "segment_adjusted_" + c for c in OHLC],
+    ]
+    if (prior_source is None) != (prior_output is None):
+        raise ValueError("Replay requires both prior source and output")
+    if prior_source is not None:
+        old_inputs = prior_source.loc[prior_source.candidate_expected_session.eq(True)].copy()
+        old_inputs.index = pd.to_datetime(old_inputs.session_date)
+        if not old_inputs.index.is_unique or not old_inputs.asset_id.eq(asset).all():
+            raise ValueError("Invalid prior source identity or dates")
+        for anchor, rows in prior_output.groupby("indicator_segment_start", sort=False):
+            old_segments[anchor] = rows
+    if replay_stats is not None:
+        replay_stats.update(reused_segments=0, rebuilt_segments=0)
     pieces = []
     for _, indices in group[good].groupby(group[good]).groups.items():
+        dates = pd.DatetimeIndex(day.loc[indices])
+        anchor = dates[0]
+        old = old_segments.get(anchor)
+        if old is not None and pd.DatetimeIndex(old.date).equals(dates):
+            current = f.loc[indices, dependencies].reset_index(drop=True)
+            previous = old_inputs.reindex(dates)[dependencies].reset_index(drop=True)
+            if current.equals(previous):
+                base.loc[indices, "indicator_segment_start"] = anchor
+                pieces.append(old[["asset_id", "date", *INDICATOR_COLUMNS]].copy())
+                if replay_stats is not None:
+                    replay_stats["reused_segments"] += 1
+                continue
+        if replay_stats is not None:
+            replay_stats["rebuilt_segments"] += 1
         r = ret.loc[indices].copy()
         r.iloc[0] = np.nan
         chain = 100.0 * np.exp(r.fillna(0).cumsum())

@@ -25,6 +25,7 @@ from alpha_edge.market.lakehouse_v3.storage import (
 )
 
 SCOPE = f"{ROOT}/gold/indicator_candidates/v1"
+INDICATOR_AUDIT_SCOPE = f"{ROOT}/gold/indicator_acceptance_audits/v1"
 ACCEPTED_GOLD = {
     "key": f"{GOLD_SCOPE}/runs/aea96-gold-full-universe-20261203/manifest.json",
     "sha256": "e49dcc752fe738ebf3d7a8970bcf8204c177f670cc94265757ac7f23b4d71851",
@@ -106,7 +107,86 @@ def previous_assets(s3, bucket, ref, gold_ref, audit_ref):
     return assets
 
 
-def run(s3, bucket, run_id, only=None, workers=4, execute=False, *, gold_ref=None, audit_ref=None, previous_ref=None):
+def accepted_previous(s3, bucket, ref, receipt_ref):
+    """Trust only a pinned, independently accepted full-universe indicator baseline."""
+    doc = json.loads(verified_bytes(s3, bucket, ref))
+    receipt = json.loads(verified_bytes(s3, bucket, receipt_ref))
+    assets = _population(doc["assets"])
+    reports = _population(receipt["assets"])
+    if (
+        ref["key"] != f"{SCOPE}/runs/{check_id(doc['run_id'])}/manifest.json"
+        or receipt_ref["key"] != f"{INDICATOR_AUDIT_SCOPE}/runs/{check_id(receipt['audit_run'])}/manifest.json"
+        or doc.get("schema") != SCHEMA
+        or doc.get("price_basis") != "causal_eod_total_return_index_100"
+        or receipt.get("schema") != "alpha_edge_gold_indicator_acceptance_v1"
+        or any(receipt.get("indicator", {}).get(k) != ref[k] for k in ("key", "sha256"))
+        or receipt.get("gold") != doc.get("gold")
+        or receipt.get("acceptance") != doc.get("acceptance")
+        or receipt.get("state") != "pass"
+        or receipt.get("failures") != {}
+        or receipt.get("failed_assets") != 0
+        or receipt.get("failed_asset_details") != []
+        or any(
+            d.get("full_universe") is not True
+            or d.get("production_eligible") is not False
+            or d.get("observation_time_verified") is not False
+            for d in (doc, receipt)
+        )
+        or set(assets) != set(reports)
+        or set(assets) != set(doc["selected"])
+        or len(doc["selected"]) != len(assets)
+        or any(d.get("asset_count") != len(assets) for d in (doc, receipt))
+        or receipt.get("passed_assets") != len(assets)
+        or receipt.get("rows") != doc.get("rows")
+    ):
+        raise ValueError("Expected an accepted full-universe indicator baseline")
+    gold = _accepted_assets(s3, bucket, doc["gold"], doc["acceptance"])
+    fields = (
+        "source_rows",
+        "rows",
+        "excluded_non_session_rows",
+        "held_rows",
+        "segments",
+        "accepted_return_count",
+        "indicator_counts",
+    )
+    if set(gold) != set(assets):
+        raise ValueError("Prior Gold and indicator populations differ")
+    for aid, asset in assets.items():
+        report = reports[aid]
+        if (
+            report.get("failures") != {}
+            or any(report.get(k) != asset.get(k) for k in fields)
+            or asset["source"] != gold[aid]["output"]
+            or asset["calendar"] != gold[aid]["calendar"]
+            or not asset["output"]["key"].startswith(SCOPE + "/runs/")
+        ):
+            raise ValueError(f"Invalid accepted baseline asset: {aid}")
+    return assets
+
+
+def same_dependencies(old, new):
+    return (
+        old["source"]["sha256"] == new["output"]["sha256"]
+        and old["calendar"] == new["calendar"]
+        and old["source_rows"] == new["rows"]
+        and old["accepted_return_count"] == new["return_counts"][PREFIX + "total_log_return"]
+    )
+
+
+def run(
+    s3,
+    bucket,
+    run_id,
+    only=None,
+    workers=4,
+    execute=False,
+    *,
+    gold_ref=None,
+    audit_ref=None,
+    previous_ref=None,
+    replay_receipt=None,
+):
     """Default to the approved snapshot; explicit references support pinned replays/tests."""
     check_id(run_id)
     if not 1 <= workers <= 16:
@@ -117,8 +197,16 @@ def run(s3, bucket, run_id, only=None, workers=4, execute=False, *, gold_ref=Non
     if only and (len(only) != len(set(only)) or not set(only) <= set(assets)):
         raise ValueError("Invalid indicator asset selection")
     selected = sorted(only or assets)
-    previous = previous_assets(s3, bucket, previous_ref, gold_ref, audit_ref) if previous_ref else {}
-    if previous_ref and not set(selected) <= set(previous):
+    if replay_receipt and not previous_ref:
+        raise ValueError("Replay receipt requires previous candidate")
+    previous = (
+        accepted_previous(s3, bucket, previous_ref, replay_receipt)
+        if replay_receipt
+        else previous_assets(s3, bucket, previous_ref, gold_ref, audit_ref)
+        if previous_ref
+        else {}
+    )
+    if previous_ref and not replay_receipt and not set(selected) <= set(previous):
         raise ValueError("Previous candidate does not cover selected assets")
     root = f"{SCOPE}/runs/{run_id}"
     config = {
@@ -135,6 +223,8 @@ def run(s3, bucket, run_id, only=None, workers=4, execute=False, *, gold_ref=Non
     if previous_ref:
         config["previous_candidate"] = previous_ref
         config["bollinger_method"] = "centered_window_v2"
+    if replay_receipt:
+        config["replay_receipt"] = replay_receipt
 
     def save(key, payload, content_type):
         return put_immutable(s3, bucket, key, payload, content_type=content_type, scope=SCOPE)
@@ -144,10 +234,23 @@ def run(s3, bucket, run_id, only=None, workers=4, execute=False, *, gold_ref=Non
 
     def process(aid):
         asset = assets[aid]
+        old = previous.get(aid)
+        if replay_receipt and old and same_dependencies(old, asset):
+            # The pinned independent receipt certifies the old output; only
+            # the accepted source reference changes if the bytes are identical.
+            verified_bytes(s3, bucket, old["output"])
+            return {
+                **old,
+                "source": asset["output"],
+                "calendar": asset["calendar"],
+                "reused": True,
+                "reused_segments": old["segments"],
+                "rebuilt_segments": 0,
+            }
         source = verified_frame(s3, bucket, asset["output"])
         if len(source) != asset["rows"] or not source.asset_id.eq(aid).all():
             raise ValueError(f"Gold identity or row count mismatch: {aid}")
-        if previous_ref:
+        if previous_ref and not replay_receipt:
             old = previous[aid]
             if (
                 old["source"] != asset["output"]
@@ -169,7 +272,13 @@ def run(s3, bucket, run_id, only=None, workers=4, execute=False, *, gold_ref=Non
             )
             if not checked["failures"] and all(checked.get(k) == old.get(k) for k in fields):
                 return {**old, "reused": True}
-        result = build_indicators(source)
+        stats = {}
+        if replay_receipt:
+            prior_source = verified_frame(s3, bucket, old["source"]) if old else None
+            prior_output = verified_frame(s3, bucket, old["output"]) if old else None
+            result = build_indicators(source, prior_source=prior_source, prior_output=prior_output, replay_stats=stats)
+        else:
+            result = build_indicators(source)
         expected = source.loc[source.candidate_expected_session.eq(True)].reset_index(drop=True)
         if len(result) != len(expected) or not result.asset_id.eq(aid).all():
             raise ValueError(f"Indicator identity or expected-session count mismatch: {aid}")
@@ -198,6 +307,8 @@ def run(s3, bucket, run_id, only=None, workers=4, execute=False, *, gold_ref=Non
             if checked["failures"] or checked.get("indicator_counts") != report["indicator_counts"]:
                 raise ValueError(f"Corrected indicator verification failed: {aid}: {checked['failures']}")
             report["reused"] = False
+        if replay_receipt:
+            report.update(stats)
         if execute:
             payload = parquet_bytes(result)
             report["output"] = save(
@@ -236,6 +347,10 @@ def run(s3, bucket, run_id, only=None, workers=4, execute=False, *, gold_ref=Non
     if previous_ref:
         doc["reused_assets"] = sum(r["reused"] for r in reports)
         doc["rebuilt_assets"] = [r["asset_id"] for r in reports if not r["reused"]]
+    if replay_receipt:
+        doc["removed_assets"] = sorted(set(previous) - set(assets))
+        doc["reused_segments"] = sum(r["reused_segments"] for r in reports)
+        doc["rebuilt_segments"] = sum(r["rebuilt_segments"] for r in reports)
     if execute:
         doc["manifest"] = save(f"{root}/manifest.json", json_bytes(doc), "application/json")
     return doc
@@ -251,12 +366,41 @@ def main():
     parser.add_argument("--execute", action="store_true", help="Write immutable candidate, otherwise read-only")
     parser.add_argument("--previous-run", help="Reuse verified objects from a previous candidate")
     parser.add_argument("--previous-sha256")
+    parser.add_argument("--previous-audit-run", help="Accepted indicator baseline receipt; enables snapshot replay")
+    parser.add_argument("--previous-audit-sha256")
+    parser.add_argument("--gold-run", help="New independently accepted Gold return snapshot")
+    parser.add_argument("--gold-sha256")
+    parser.add_argument("--gold-audit-run")
+    parser.add_argument("--gold-audit-sha256")
     args = parser.parse_args()
     if bool(args.previous_run) != bool(args.previous_sha256):
         parser.error("--previous-run and --previous-sha256 must be supplied together")
     previous_ref = (
         {"key": f"{SCOPE}/runs/{check_id(args.previous_run)}/manifest.json", "sha256": args.previous_sha256}
         if args.previous_run
+        else None
+    )
+    if bool(args.previous_audit_run) != bool(args.previous_audit_sha256):
+        parser.error("Previous audit run and checksum must be supplied together")
+    replay_receipt = (
+        {
+            "key": f"{INDICATOR_AUDIT_SCOPE}/runs/{check_id(args.previous_audit_run)}/manifest.json",
+            "sha256": args.previous_audit_sha256,
+        }
+        if args.previous_audit_run
+        else None
+    )
+    gold_args = (args.gold_run, args.gold_sha256, args.gold_audit_run, args.gold_audit_sha256)
+    if any(gold_args) and not all(gold_args):
+        parser.error("Supply all four new Gold run and acceptance arguments")
+    gold_ref = (
+        {"key": f"{GOLD_SCOPE}/runs/{check_id(args.gold_run)}/manifest.json", "sha256": args.gold_sha256}
+        if args.gold_run
+        else None
+    )
+    audit_ref = (
+        {"key": f"{AUDIT_SCOPE}/runs/{check_id(args.gold_audit_run)}/manifest.json", "sha256": args.gold_audit_sha256}
+        if args.gold_audit_run
         else None
     )
     doc = run(
@@ -267,6 +411,9 @@ def main():
         args.workers,
         args.execute,
         previous_ref=previous_ref,
+        replay_receipt=replay_receipt,
+        gold_ref=gold_ref,
+        audit_ref=audit_ref,
     )
     print(json.dumps({**doc, "assets": doc["assets"] if len(doc["assets"]) <= 15 else None}, indent=2))
 

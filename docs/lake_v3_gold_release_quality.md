@@ -131,3 +131,26 @@ a current view/pointer or production consumer.
 
 This is the versioned proposed contract, not implementation, live S3 audit,
 review sign-off or production release.
+
+## First implementation pilot (2026-12-06)
+
+The initial aggregator reuses the AEA-97 accepted-baseline validator, reconciles
+the financial plan, Silver USD, Gold returns and indicators, and reads verified
+Gold, indicator and calendar objects per selected asset. It reports distinct
+affected sessions separately from overlapping reason counts. Session gap
+findings identify the observed boundary, not the absent session date.
+
+```bash
+poetry run python -m alpha_edge.market.audit_gold_release_quality_v3 \
+  --run-id aea98-quality-pilot-20261206 \
+  --only EQH1ef5845b5bfba875 --only CRYPTO:BTC-USD --workers 2
+```
+
+Defaults pin the accepted historical indicator manifest and audit receipt.
+Omit both selectors and choose a new run ID for a full population scan.
+Add `--execute` to persist immutable per-asset finding tables and a final
+report under `gold/release_quality_audits/v1/runs/<run-id>`.
+No release pointer is changed. The receipt is explicitly incomplete: Bronze
+universe and source reconciliation, corporate-action/FX independent evidence,
+and release approval remain pending. A passing numerical receipt is not a
+release approval. Do not treat populated indicator rows as certified rows.

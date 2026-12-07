@@ -154,3 +154,37 @@ No release pointer is changed. The receipt is explicitly incomplete: Bronze
 universe and source reconciliation, corporate-action/FX independent evidence,
 and release approval remain pending. A passing numerical receipt is not a
 release approval. Do not treat populated indicator rows as certified rows.
+
+## Historical quarantine recovery (2026-12-07)
+
+The full quality inventory found 5,265,321 expected observations with inherited
+quarantine in 1,107 assets. The counterfactual split-basis assessment identifies
+3,886,635 outside the remaining prefix. The four-asset in-memory pilot recovered
+46,283 prefix rows and 46,260 USD total returns without changing accepted
+returns, with 23 economic-review event holds retained.
+
+The reusable recovery job pins the original quality inventory and AEA-94
+execution plan, replays the original Bronze quarantine rules and validates the
+split-basis approvals by source hash and ratio. It preserves the original
+quarantine field separately, retains unresolved prefix and session restrictions,
+and keeps approved price-basis events on economic return review. It reruns the
+Silver USD, Gold returns and indicators transforms and their existing independent
+arithmetic checks. Any changed accepted return or newly flagged extreme return
+keeps the original asset outputs. Source and receipt mismatches cannot authorize
+recovery. No production eligibility is implied.
+
+```bash
+poetry run python -m alpha_edge.market.recover_gold_quarantine_v3 \
+  --run-id aea98-recovery-pilot-20261207 --workers 2 \
+  --only EQHd91b975a08f2ee12 --only EQHab548f2daa660b7f \
+  --only EQHb0a0ad1197dd3bda --only EQHa4b3df1596e44a2e
+```
+
+Omit selectors for all affected assets. Add `--execute` to persist only passing
+three-layer review objects and a final overlay manifest under
+`gold/quarantine_recovery_candidates/v1/runs/<run-id>`. Failed and unchanged
+assets retain the pinned baseline references; unaffected assets remain in the
+original universe manifest. Without execute the job is read-only. Repeating an
+identical execute run uses immutable content-addressed objects; no production
+pointer or prior snapshot changes. This is a review overlay, not a canonical
+Silver/Gold publication; integration and independent release review follow.

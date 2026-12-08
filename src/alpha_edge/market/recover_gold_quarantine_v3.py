@@ -67,6 +67,19 @@ def propose(source, findings):
     return candidate, release, hold
 
 
+def extreme_endpoints(source, release, dates):
+    """Keep both observations behind each flagged return out of the candidate."""
+    expected = source.index[source.candidate_expected_session.eq(True)]
+    sessions = pd.Index(pd.to_datetime(source.loc[expected, "session_date"]))
+    positions = sessions.get_indexer(pd.to_datetime(sorted(dates)))
+    if (positions <= 0).any():
+        raise ValueError("Flagged return has no identifiable predecessor")
+    endpoints = expected[sorted(set(positions) | set(positions - 1))]
+    if not release.loc[endpoints].all():
+        raise ValueError("Flagged return touches an observation outside proposed recovery")
+    return endpoints
+
+
 def compare_existing(old, new):
     """Never accept a candidate that loses or changes an already accepted return."""
     differences = {}
@@ -124,7 +137,7 @@ def reconcile(raw, source, bundle, approvals, aid, sha):
     }
 
 
-def run(s3, bucket, run_id, workers=4, execute=False, only=None):
+def run(s3, bucket, run_id, workers=4, execute=False, only=None, extreme_receipt=None):
     check_id(run_id)
     if not 1 <= workers <= 16:
         raise ValueError("Invalid worker count")
@@ -158,8 +171,33 @@ def run(s3, bucket, run_id, workers=4, execute=False, only=None):
     }
     if sum(inventory[a]["finding_counts"].get("HISTORICAL_QUARANTINE", 0) for a in affected) != quality["totals"]["finding_counts"]["HISTORICAL_QUARANTINE"]:
         raise ValueError("Quarantine inventory totals mismatch")
-    selected = sorted(only or affected)
-    if len(set(selected)) != len(selected) or not set(selected) <= affected:
+    review = {}
+    if extreme_receipt is not None:
+        previous = read(extreme_receipt)
+        if (
+            previous.get("schema") != "alpha_edge_aea98_quarantine_recovery_v1"
+            or previous.get("full_affected_population") is not True
+            or previous.get("quality") != QUALITY
+            or previous.get("execution_plan_version") != EXECUTION_PLAN
+            or any(previous.get(k) != quality[k] for k in ("silver", "gold", "indicator"))
+        ):
+            raise ValueError("Recovery receipt does not match the baseline")
+        previous_assets = population(previous["assets"])
+        if set(previous_assets) != affected:
+            raise ValueError("Recovery receipt population mismatch")
+        review = {
+            aid: {day for days in row["new_extreme_reviews"].values() for day in days}
+            for aid, row in previous_assets.items()
+            if row["state"] == "held" and row.get("new_extreme_reviews")
+            and not any(row.get(field) for field in (
+                "diagnostic_error", "local_financial_failure_sessions",
+                "return_failures", "indicator_failures", "changed_existing_returns",
+            ))
+        }
+
+    eligible = set(review) if extreme_receipt is not None else affected
+    selected = sorted(only or eligible)
+    if len(set(selected)) != len(selected) or not selected or not set(selected) <= eligible:
         raise ValueError("Expected affected asset selectors")
     execution = residual.load_execution_plan(s3, bucket, EXECUTION_PLAN)
     bundle = load_bundle(s3, bucket, execution["bundle_version"])
@@ -176,6 +214,9 @@ def run(s3, bucket, run_id, workers=4, execute=False, only=None):
         "full_affected_population": set(selected) == affected,
         "gold": quality["gold"], "silver": quality["silver"], "indicator": quality["indicator"],
     }
+
+    if extreme_receipt is not None:
+        config["extreme_review_receipt"] = extreme_receipt
 
     def save(key, payload, content_type):
         return put_immutable(s3, bucket, key, payload, content_type=content_type, scope=SCOPE)
@@ -207,6 +248,12 @@ def run(s3, bucket, run_id, workers=4, execute=False, only=None):
             report["quarantined_rows"] = int((source.candidate_expected_session.eq(True) & source.historical_quarantine.eq(True)).sum())
             if report["quarantined_rows"] != inventory[aid]["finding_counts"]["HISTORICAL_QUARANTINE"]:
                 raise ValueError("Quarantine row inventory mismatch")
+            if aid in review:
+                endpoints = extreme_endpoints(source, release, review[aid])
+                candidate.loc[endpoints, "historical_quarantine"] = True
+                release.loc[endpoints] = False
+                report["flagged_return_sessions"] = len(review[aid])
+                report["retained_endpoint_sessions"] = len(endpoints)
             report["proposed_recovery"] = int(release.sum())
             report["economic_review_holds"] = int(hold.sum())
             if not release.any():
@@ -284,13 +331,24 @@ def main():
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--only", action="append")
+    parser.add_argument("--extreme-review-run")
+    parser.add_argument("--extreme-review-sha256")
     parser.add_argument("--execute", action="store_true")
     args = parser.parse_args()
+    if bool(args.extreme_review_run) != bool(args.extreme_review_sha256):
+        parser.error("Provide both extreme-review run and SHA-256")
+    ref = None
+    if args.extreme_review_run:
+        ref = {
+            "key": f"{SCOPE}/runs/{check_id(args.extreme_review_run)}/manifest.json",
+            "sha256": args.extreme_review_sha256,
+        }
     result = run(boto3.client("s3", region_name=args.region), args.bucket, args.run_id,
-                 args.workers, args.execute, args.only)
+                 args.workers, args.execute, args.only, ref)
     print(json.dumps({
         **{k: v for k, v in result.items() if k not in ("assets", "selected")},
         "held_examples": [r for r in result["assets"] if r["state"] == "held"][:10],
+        "retained_endpoint_sessions": sum(r.get("retained_endpoint_sessions", 0) for r in result["assets"]),
     }, indent=2, default=str))
 
 

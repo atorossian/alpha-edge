@@ -177,3 +177,8 @@ B76AE0C6E73A562C,ATKR,equity,Asset not publicly traded anymore,Acquired by Prysm
 E15C493CCEE55296,LESL,equity,historical_only,Chapter 11 and Nasdaq delisting; retain Bronze history; exclude OTC successor LESLQ
 78D0D5C2400AADC3,COP,equity,historical_only,CompuGroup Medical Frankfurt regulated listing ended 2025-06-24; no longer tradable in Quantfury per owner; retain Hamburg Bronze history; do not exclude ConocoPhillips
 84C099F52345F31B,ROKU,equity,historical_only,Fox acquisition completed 2026-11-06; Nasdaq trading halted before 2026-11-09 per SEC 8-K; retain canonical asset ID and existing Bronze history
+E50AF7590875F989,OCI,equity,historical_only,Last eligible session 2026-11-26; Euronext Amsterdam delisting effective 2026-11-27; retain canonical asset ID and existing Bronze history
+BF8BAB3E1483911B,TECH,equity,historical_only,Last eligible session 2026-12-01; Bio-Techne merger; Nasdaq final trading session; retain canonical asset ID and existing Bronze history
+68501C9A13BCCE91,REC,equity,historical_only,Last eligible session 2026-11-19; suspended 2026-11-20 and 2026-11-23; delisted 2026-11-24; later vendor rows require review; retain canonical asset ID and existing Bronze history
+56C365666552B242,AES,equity,historical_only,Last eligible session 2026-12-01; NYSE suspended trading 2026-12-02 after merger; retain canonical asset ID and existing Bronze history
+03098DC8EE199E80,DV,equity,historical_only,Last eligible session 2026-11-27; NYSE suspended trading 2026-11-30 after merger; retain canonical asset ID and existing Bronze history

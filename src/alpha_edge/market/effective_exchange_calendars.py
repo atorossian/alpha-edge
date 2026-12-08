@@ -34,7 +34,7 @@ TRANSFERS = {
 TXSE_POLICY = {
     "calendar_id": "TXSE",
     "valid_from": "2026-10-05",
-    "valid_through": "2026-11-27",
+    "valid_through": "2026-12-07",
     "timezone": "America/New_York",
     "regular_close": "16:00",
     "closed": ["2026-11-26"],
@@ -42,6 +42,8 @@ TXSE_POLICY = {
     "source_references": [
         "https://www.txse.com/alerts/txse-production-launch-and-market-activation",
         "https://www.txse.com/alerts/004f30f7-f4f4-4020-9918-c24e8d15b3ce",
+        "https://www.txse.com/alerts/aa3c2721-bda4-4377-aedb-3436e7bdb525",
+        "https://www.txse.com/filings/sr-txse-2026-059.pdf",
     ],
 }
 

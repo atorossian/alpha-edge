@@ -95,3 +95,32 @@ def test_acceptance_gates_and_receipt(monkeypatch, scenario, audit_state):
         assert not report["production_eligible"]
         assert indicators.call_args.kwargs["audit_ref"] == "accepted_returns"
         assert save.call_args.args[-1]["gold_indicators_audit"] == "accepted_indicators"
+
+
+def test_automatic_inputs_use_daily_sessions_and_official_fx(monkeypatch, scenario):
+    bronze, objects = scenario
+    bronze["promotion_seed"] = {"key": "seed"}
+    objects["seed"] = {"adjustment_audit": {"key": "actions"}, "fx_audit": {"key": "historic-fx"}}
+    prepare = Mock(return_value={"state": "candidate_written", "manifest": {"key": "sessions"}})
+    fx = Mock(return_value={"key": "fx"})
+    adjusted = Mock(return_value={"state": "candidate_written", "manifest": {"key": "adjusted"}})
+    monkeypatch.setattr(promotion.prepare_daily_silver_v3, "run", prepare)
+    monkeypatch.setattr(promotion.prepare_daily_fx_v3, "build", fx)
+    monkeypatch.setattr(promotion.prepare_daily_adjusted_v3, "build", adjusted)
+
+    def save(s3, bucket, key, report):
+        objects[key] = report
+        return {"key": key}
+
+    monkeypatch.setattr(promotion, "put_json", save)
+    silver = Mock(return_value={"manifest": "silver"})
+    monkeypatch.setattr(promotion.build_silver_usd_v3, "run", silver)
+    monkeypatch.setattr(promotion.build_gold_returns_v3, "run", Mock(return_value={"manifest": "gold"}))
+    monkeypatch.setattr(
+        promotion.audit_gold_returns_v3, "run", Mock(return_value={"state": "fail", "receipt": "failed"})
+    )
+    report = promotion.run(None, "bucket", bronze, None, 4)
+    assert report["stage"] == "gold_returns_audit"
+    assert fx.call_args.args[-1] == {"key": "historic-fx"}
+    assert adjusted.call_args.args[2:4] == ({"key": "sessions"}, {"key": "actions"})
+    assert silver.call_args.args[2:4] == ({"key": "adjusted"}, {"key": "fx"})

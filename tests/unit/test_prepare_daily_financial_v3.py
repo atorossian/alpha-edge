@@ -1,0 +1,78 @@
+import pandas as pd
+import pytest
+
+from alpha_edge.market import prepare_daily_adjusted_v3 as adjusted
+from alpha_edge.market import prepare_daily_fx_v3 as fx
+from alpha_edge.market.lakehouse_v3.storage import LakehouseError
+
+
+def test_fx_preserves_prior_values_for_missing_observations_and_applies_revisions():
+    dates = pd.date_range("2026-12-01", periods=4)
+    previous = pd.Series([1.0, 1.1, 1.2], index=dates[:3])
+    delta = pd.Series([1.15, float("nan"), 1.3], index=dates[1:])
+    assert fx.extend(previous, delta, currency="EUR").tolist() == [1, 1.15, 1.2, 1.3]
+    with pytest.raises(LakehouseError, match="no overlap"):
+        fx.extend(previous, delta.iloc[-1:], currency="EUR")
+
+
+@pytest.fixture
+def append_case():
+    bars = pd.DataFrame(
+        {
+            **{name: [1.0, 1.1, 1.2] for name in adjusted.OHLC},
+            "volume": [1.0] * 3,
+            "currency_original": ["USD"] * 3,
+            "asset_id": ["one"] * 3,
+            "provider_symbol": ["ONE"] * 3,
+            "dividends": [0.0] * 3,
+            "stock_splits": [0.0] * 3,
+            "source_timestamp": [""] * 3,
+            "source_timezone": ["UTC"] * 3,
+            "adj_close": [1.0, 1.1, 1.2],
+            "session_date": ["2026-12-01", "2026-12-02", "2026-12-03"],
+        }
+    )
+    prior = (
+        bars.iloc[:2]
+        .copy()
+        .assign(
+            candidate_origin="bronze",
+            historical_quarantine=False,
+            candidate_provisional=False,
+            correction_sources=["", "approved_cash"],
+            candidate_cash=[0, 0.02],
+            candidate_share_multiplier=1,
+            candidate_spin_reference=0,
+            candidate_spin_actual=0,
+            candidate_expected_session=True,
+            candidate_residual_boundary_review=False,
+            candidate_residual_cash_review=False,
+            candidate_price_return=[float("nan"), 0.1],
+            candidate_total_return=[float("nan"), 0.12],
+            candidate_reference_return=[float("nan"), 0.12],
+            candidate_adjustment_factor=[float("nan"), 0.98],
+            candidate_volume=1,
+        )
+    )
+    for name in adjusted.OHLC:
+        prior[f"candidate_{name}"] = prior[name]
+    cal = bars[["session_date"]].assign(is_expected_session=True, ohlc_eligible=True, calendar_exception_review=False)
+    return prior, cal.iloc[:2], bars, cal, pd.DataFrame(columns=["issue", "session_date"])
+
+
+def test_append_retains_approved_cash_and_historical_returns(append_case):
+    out, _ = adjusted.append_unchanged(*append_case)
+    assert out.candidate_cash.tolist() == [0, 0.02, 0]
+    assert out.candidate_total_return.iloc[1] == 0.12
+    assert out.candidate_total_return.iloc[2] == pytest.approx(1.2 / 1.1 - 1)
+    assert out.correction_sources.tolist() == ["", "approved_cash", ""]
+
+
+@pytest.mark.parametrize(
+    ("index", "field", "message"),
+    [(1, "close", "Historical Bronze evidence changed"), (2, "dividends", "New corporate action")],
+)
+def test_append_holds_changed_evidence(append_case, index, field, message):
+    append_case[2].loc[index, field] = 2
+    with pytest.raises(LakehouseError, match=message):
+        adjusted.append_unchanged(*append_case)

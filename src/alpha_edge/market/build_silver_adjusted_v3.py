@@ -179,6 +179,97 @@ def _same(a, b):
     return math.isclose(float(a), float(b), rel_tol=1e-7, abs_tol=1e-8)
 
 
+def calculate_candidate_returns(
+    f, cal, findings, expected, eligible, *, residual_decisions, preserve_returns_through=None
+):
+    """Update candidate return arithmetic and re-anchor uninterrupted price chains."""
+    gaps = set(findings.loc[findings.issue.eq("missing_expected_session"), "session_date"].astype(str)) - set(f.index)
+    dates = pd.Series(f.index, index=f.index)
+    # Work on expected trading sessions only; preserve placeholders in output.
+    trade = f.loc[expected].copy()
+    col = [f"candidate_{c}" for c in OHLC]
+    valid = (
+        np.isfinite(trade[col]).all(axis=1)
+        & trade[col].gt(0).all(axis=1)
+        & trade.candidate_high.ge(trade[["candidate_open", "candidate_close"]].max(axis=1))
+        & trade.candidate_low.le(trade[["candidate_open", "candidate_close"]].min(axis=1))
+        & eligible.loc[trade.index]
+    )
+    prev = trade.candidate_close.shift()
+    prev_day = pd.Series(trade.index, index=trade.index).shift()
+    cur_day = dates.loc[trade.index]
+    blocked = pd.Series(False, index=trade.index)
+    for day in gaps | set(cal.index[cal.calendar_exception_review.eq(True)]):
+        blocked |= prev_day.lt(day) & cur_day.gt(day)
+    good = valid & valid.shift(fill_value=False) & ~blocked
+    if residual_decisions:
+        good &= ~trade.candidate_residual_boundary_review & ~trade.candidate_residual_cash_review
+    trade["candidate_price_return"] = (trade.candidate_close / prev - 1).where(good)
+    value = trade.candidate_close * trade.candidate_share_multiplier + trade.candidate_cash
+    trade["candidate_total_return"] = ((value + trade.candidate_spin_actual) / prev - 1).where(good)
+    trade["candidate_reference_return"] = ((value + trade.candidate_spin_reference) / prev - 1).where(good)
+    trade["candidate_adjustment_factor"] = (
+        (1 - (trade.candidate_cash + trade.candidate_spin_reference) / prev) / trade.candidate_share_multiplier
+    ).where(good)
+    invalid_factor = ~np.isfinite(trade.candidate_adjustment_factor) | trade.candidate_adjustment_factor.le(0)
+    trade["candidate_total_return"] = trade.candidate_total_return.mask(invalid_factor)
+    trade["candidate_reference_return"] = trade.candidate_reference_return.mask(invalid_factor)
+    for c in ("candidate_total_return", "candidate_reference_return", "candidate_adjustment_factor"):
+        trade[c] = trade[c].where(np.isfinite(trade[c]) & trade[c].gt(0 if c.endswith("factor") else -1))
+    if preserve_returns_through is not None:
+        prefix = trade.index <= preserve_returns_through
+        for column in (
+            "candidate_price_return",
+            "candidate_total_return",
+            "candidate_reference_return",
+            "candidate_adjustment_factor",
+        ):
+            trade.loc[prefix, column] = f.loc[trade.index[prefix], column]
+    # Chain actual total returns only. Unknown distributed security close or
+    # missing session breaks the chain, never masquerades as a zero return.
+    trade["candidate_adjusted_close"] = np.nan
+    trade["candidate_segment_adjusted_close"] = np.nan
+    trade["candidate_segment_id"] = pd.Series(pd.NA, index=trade.index, dtype="string")
+    if len(trade):
+        ret = trade.candidate_total_return.to_numpy()
+        bad = np.flatnonzero(~np.isfinite(ret[1:]) | (ret[1:] <= -1)) + 1
+        boundaries = np.r_[0, bad, len(trade)]
+        for start, end in pairwise(boundaries):
+            if not bool(valid.iloc[end - 1]):
+                continue
+            chain = np.cumprod(1 + ret[start + 1 : end][::-1])[::-1]
+            anchor = trade.candidate_close.iloc[end - 1]
+            values = np.r_[anchor / chain, anchor]
+            if not np.isfinite(values).all() or not (values > 0).all():
+                raise ValueError("Non-finite adjusted candidate chain")
+            ix = trade.index[start:end]
+            trade.loc[ix, "candidate_segment_adjusted_close"] = values
+            trade.loc[ix, "candidate_segment_id"] = str(ix[-1])
+            if end == len(trade):
+                trade.loc[ix, "candidate_adjusted_close"] = values
+    for c in (
+        "candidate_price_return",
+        "candidate_total_return",
+        "candidate_reference_return",
+        "candidate_adjustment_factor",
+        "candidate_adjusted_close",
+        "candidate_segment_adjusted_close",
+        "candidate_segment_id",
+    ):
+        f[c] = trade[c]
+    for c in ("open", "high", "low"):
+        f[f"candidate_adjusted_{c}"] = f[f"candidate_{c}"] * f.candidate_adjusted_close / f.candidate_close
+        f[f"candidate_segment_adjusted_{c}"] = (
+            f[f"candidate_{c}"] * f.candidate_segment_adjusted_close / f.candidate_close
+        )
+    # Cash distributions and spin-off reference coefficients do not change
+    # share counts; volume uses only the corrected quotation/share basis.
+    f["candidate_adjusted_volume"] = f.candidate_volume
+    f["candidate_return_review_required"] = expected & f.candidate_total_return.isna()
+    f["candidate_unavailable_factor"] = expected & f.candidate_adjustment_factor.isna()
+    f["candidate_large_return_review"] = f.candidate_total_return.abs().gt(0.30)
+
+
 def reconstruct(bars, calendar, findings, bundle, *, asset_id, symbol, source_key, sha, residual_responses=None):
     """Apply each pinned correction once; keep source and candidate fields separate."""
     raw = bars.copy(deep=True).sort_values("session_date").reset_index(drop=True)
@@ -404,82 +495,7 @@ def reconstruct(bars, calendar, findings, bundle, *, asset_id, symbol, source_ke
         | manual
         | f.correction_sources.str.contains("spin_off_quote_basis", regex=False)
     )
-    gaps = set(findings.loc[findings.issue.eq("missing_expected_session"), "session_date"].astype(str)) - set(f.index)
-    dates = pd.Series(f.index, index=f.index)
-    # Work on expected trading sessions only; preserve placeholders in output.
-    trade = f.loc[expected].copy()
-    col = [f"candidate_{c}" for c in OHLC]
-    valid = (
-        np.isfinite(trade[col]).all(axis=1)
-        & trade[col].gt(0).all(axis=1)
-        & trade.candidate_high.ge(trade[["candidate_open", "candidate_close"]].max(axis=1))
-        & trade.candidate_low.le(trade[["candidate_open", "candidate_close"]].min(axis=1))
-        & eligible.loc[trade.index]
-    )
-    prev = trade.candidate_close.shift()
-    prev_day = pd.Series(trade.index, index=trade.index).shift()
-    cur_day = dates.loc[trade.index]
-    blocked = pd.Series(False, index=trade.index)
-    for day in gaps | set(cal.index[cal.calendar_exception_review.eq(True)]):
-        blocked |= prev_day.lt(day) & cur_day.gt(day)
-    good = valid & valid.shift(fill_value=False) & ~blocked
-    if "residual_decisions" in bundle:
-        good &= ~trade.candidate_residual_boundary_review & ~trade.candidate_residual_cash_review
-    trade["candidate_price_return"] = (trade.candidate_close / prev - 1).where(good)
-    value = trade.candidate_close * trade.candidate_share_multiplier + trade.candidate_cash
-    trade["candidate_total_return"] = ((value + trade.candidate_spin_actual) / prev - 1).where(good)
-    trade["candidate_reference_return"] = ((value + trade.candidate_spin_reference) / prev - 1).where(good)
-    trade["candidate_adjustment_factor"] = (
-        (1 - (trade.candidate_cash + trade.candidate_spin_reference) / prev) / trade.candidate_share_multiplier
-    ).where(good)
-    invalid_factor = ~np.isfinite(trade.candidate_adjustment_factor) | trade.candidate_adjustment_factor.le(0)
-    trade["candidate_total_return"] = trade.candidate_total_return.mask(invalid_factor)
-    trade["candidate_reference_return"] = trade.candidate_reference_return.mask(invalid_factor)
-    for c in ("candidate_total_return", "candidate_reference_return", "candidate_adjustment_factor"):
-        trade[c] = trade[c].where(np.isfinite(trade[c]) & trade[c].gt(0 if c.endswith("factor") else -1))
-    # Chain actual total returns only. Unknown distributed security close or
-    # missing session breaks the chain, never masquerades as a zero return.
-    trade["candidate_adjusted_close"] = np.nan
-    trade["candidate_segment_adjusted_close"] = np.nan
-    trade["candidate_segment_id"] = pd.Series(pd.NA, index=trade.index, dtype="string")
-    if len(trade):
-        ret = trade.candidate_total_return.to_numpy()
-        bad = np.flatnonzero(~np.isfinite(ret[1:]) | (ret[1:] <= -1)) + 1
-        boundaries = np.r_[0, bad, len(trade)]
-        for start, end in pairwise(boundaries):
-            if not bool(valid.iloc[end - 1]):
-                continue
-            chain = np.cumprod(1 + ret[start + 1 : end][::-1])[::-1]
-            anchor = trade.candidate_close.iloc[end - 1]
-            values = np.r_[anchor / chain, anchor]
-            if not np.isfinite(values).all() or not (values > 0).all():
-                raise ValueError("Non-finite adjusted candidate chain")
-            ix = trade.index[start:end]
-            trade.loc[ix, "candidate_segment_adjusted_close"] = values
-            trade.loc[ix, "candidate_segment_id"] = str(ix[-1])
-            if end == len(trade):
-                trade.loc[ix, "candidate_adjusted_close"] = values
-    for c in (
-        "candidate_price_return",
-        "candidate_total_return",
-        "candidate_reference_return",
-        "candidate_adjustment_factor",
-        "candidate_adjusted_close",
-        "candidate_segment_adjusted_close",
-        "candidate_segment_id",
-    ):
-        f[c] = trade[c]
-    for c in ("open", "high", "low"):
-        f[f"candidate_adjusted_{c}"] = f[f"candidate_{c}"] * f.candidate_adjusted_close / f.candidate_close
-        f[f"candidate_segment_adjusted_{c}"] = (
-            f[f"candidate_{c}"] * f.candidate_segment_adjusted_close / f.candidate_close
-        )
-    # Cash distributions and spin-off reference coefficients do not change
-    # share counts; volume uses only the corrected quotation/share basis.
-    f["candidate_adjusted_volume"] = f.candidate_volume
-    f["candidate_return_review_required"] = expected & f.candidate_total_return.isna()
-    f["candidate_unavailable_factor"] = expected & f.candidate_adjustment_factor.isna()
-    f["candidate_large_return_review"] = f.candidate_total_return.abs().gt(0.30)
+    calculate_candidate_returns(f, cal, findings, expected, eligible, residual_decisions="residual_decisions" in bundle)
     dup, _ = duplicate_evidence.assess(raw.reset_index(drop=True), currency_normalized)
     dup = duplicates.mark_legitimate_pairs(
         dup, currency_normalized, bundle["duplicates"], asset_id=asset_id, provider_symbol=symbol, bronze_sha256=sha

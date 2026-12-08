@@ -1,0 +1,177 @@
+"""Carry forward audited corporate-action decisions for unchanged Bronze history."""
+
+import json
+from concurrent.futures import ThreadPoolExecutor
+
+import pandas as pd
+
+from alpha_edge.market.build_silver_adjusted_v3 import OHLC, calculate_candidate_returns
+from alpha_edge.market.ingest_bronze_incremental import REVISION_FIELDS
+from alpha_edge.market.lakehouse_v3.storage import (
+    LakehouseError,
+    digest,
+    json_bytes,
+    parquet_bytes,
+    put_immutable,
+    put_json,
+    read_object,
+    verified_bytes,
+    verified_frame,
+)
+from alpha_edge.market.prepare_daily_silver_v3 import SCOPE
+
+
+def append_unchanged(prior, prior_calendar, bars, calendar, findings):
+    """Carry forward accepted rows; stop if older evidence or the action basis changed."""
+    prior = prior.set_index("session_date").sort_index()
+    bars = bars.set_index("session_date").sort_index()
+    calendar = calendar.set_index("session_date").sort_index()
+    prior_calendar = prior_calendar.set_index("session_date").sort_index()
+    boundary = prior.index.max()
+    raw_prior = prior.loc[prior.candidate_origin.ne("manual_observation")]
+    prefix = bars.loc[bars.index <= boundary]
+    fields = [*REVISION_FIELDS, "provider_symbol", "asset_id"]
+    try:
+        pd.testing.assert_frame_equal(raw_prior[fields], prefix[fields], check_dtype=False, check_exact=True)
+    except AssertionError as exc:
+        raise LakehouseError("Historical Bronze evidence changed and requires an updated adjustment approval") from exc
+
+    suffix = bars.loc[bars.index > boundary].copy()
+    existing_calendar = prior_calendar.loc[prior_calendar.index <= boundary]
+    if suffix.empty:
+        return prior.reset_index(), existing_calendar.reset_index()
+    actions = suffix[["dividends", "stock_splits"]].apply(pd.to_numeric, errors="raise")
+    if actions.isna().any().any() or actions.ne(0).any().any():
+        raise LakehouseError("New corporate action requires review")
+    if not suffix.currency_original.eq(raw_prior.currency_original.iloc[-1]).all():
+        raise LakehouseError("New quote currency requires review")
+    new_calendar = calendar.loc[suffix.index]
+    if new_calendar.calendar_exception_review.eq(True).any():
+        raise LakehouseError("New calendar exception requires review")
+    if prior.historical_quarantine.iloc[-1]:
+        raise LakehouseError("Cannot automatically extend a quarantined tail")
+
+    for column in (*OHLC, "volume"):
+        suffix[f"candidate_{column}"] = pd.to_numeric(suffix[column], errors="raise")
+    suffix = suffix.assign(
+        candidate_cash=0.0,
+        candidate_share_multiplier=1.0,
+        candidate_spin_reference=0.0,
+        candidate_spin_actual=0.0,
+        candidate_provisional=False,
+        candidate_volume_estimated=False,
+        candidate_session_calendar_provisional=False,
+        candidate_expected_session=new_calendar.is_expected_session.eq(True),
+        candidate_origin="bronze",
+        correction_sources="",
+        candidate_residual_boundary_review=False,
+        candidate_residual_cash_review=False,
+        historical_quarantine=False,
+        production_eligible=False,
+    )
+    frame = pd.concat([prior, suffix], sort=False)
+    frame["session_date"] = frame.index
+    cal = pd.concat([existing_calendar, new_calendar])
+    expected = frame.candidate_expected_session.eq(True)
+    eligible = (
+        cal.ohlc_eligible.reindex(frame.index).eq(True)
+        | frame.candidate_origin.eq("manual_observation")
+        | frame.correction_sources.str.contains("spin_off_quote_basis", regex=False)
+    )
+    calculate_candidate_returns(
+        frame, cal, findings, expected, eligible, residual_decisions=True, preserve_returns_through=boundary
+    )
+    new = frame.index > boundary
+    frame.loc[new, "candidate_return_review_required"] = expected & frame.candidate_total_return.isna()
+    frame.loc[new, "candidate_unavailable_factor"] = expected & frame.candidate_adjustment_factor.isna()
+    frame.loc[new, "candidate_large_return_review"] = frame.candidate_total_return.abs().gt(0.30)
+    frame.loc[new, "candidate_adjusted_volume"] = frame.candidate_volume
+    return frame.reset_index(drop=True), cal.reset_index()
+
+
+def build(s3, bucket, sessions_ref, audit_ref, workers):
+    audit = json.loads(verified_bytes(s3, bucket, audit_ref))
+    if (
+        audit.get("schema") != "alpha_edge_aea94_consolidated_audit_v1"
+        or audit.get("audit_pass") is not True
+        or audit.get("failures") != []
+    ):
+        raise LakehouseError("Expected a passing consolidated adjustment audit")
+    prior = json.loads(verified_bytes(s3, bucket, audit["plan"]))
+    sessions = json.loads(verified_bytes(s3, bucket, sessions_ref))
+    prior_assets = {asset["asset_id"]: asset for asset in prior["assets"]}
+    root = f"{SCOPE}/adjusted/{digest(json_bytes([sessions_ref, audit_ref]))}"
+
+    def save(key, frame):
+        payload = parquet_bytes(frame)
+        return put_immutable(
+            s3,
+            bucket,
+            f"{key}-{digest(payload)}.parquet",
+            payload,
+            content_type="application/vnd.apache.parquet",
+            scope=SCOPE,
+        )
+
+    def process(asset):
+        aid = asset["asset_id"]
+        key = f"{root}/assets/{digest(aid.encode())}"
+        checkpoint = read_object(s3, bucket, f"{key}/manifest.json", optional=True)
+        if checkpoint is not None:
+            row = json.loads(checkpoint[0])
+            for name in ("output", "calendar"):
+                verified_bytes(s3, bucket, row[name])
+            return row, None
+        if aid not in prior_assets:
+            return None, {"asset_id": aid, "reason": "Missing audited adjusted history"}
+        base, current = prior_assets[aid], asset["outputs"]
+        try:
+            frame, cal = append_unchanged(
+                verified_frame(s3, bucket, base["output"]),
+                verified_frame(s3, bucket, base["calendar"]),
+                verified_frame(s3, bucket, current["bars"]),
+                verified_frame(s3, bucket, current["calendar"]),
+                verified_frame(s3, bucket, current["findings"]),
+            )
+        except LakehouseError as exc:
+            return None, {"asset_id": aid, "reason": str(exc)}
+        result = {
+            "asset_id": aid,
+            "bronze_data": asset["bronze_data"],
+            "output": save(f"{key}/adjusted", frame),
+            "calendar": save(f"{key}/calendar", cal),
+            "candidate_rows": len(frame),
+        }
+        put_json(s3, bucket, f"{key}/manifest.json", result)
+        return result, None
+
+    adjusted, reviews = [], []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for index, (row, review) in enumerate(pool.map(process, sessions["assets"]), 1):
+            if review:
+                reviews.append(review)
+            else:
+                adjusted.append(row)
+            if index % 100 == 0:
+                print(
+                    f"[silver-adjusted] {index}/{len(sessions['assets'])} prepared={len(adjusted)} held={len(reviews)}",
+                    flush=True,
+                )
+    if reviews:
+        evidence = {"sessions": sessions_ref, "approval": audit_ref, "reviews": reviews}
+        ref = put_json(s3, bucket, f"{root}/review-{digest(json_bytes(evidence))}.json", evidence)
+        return {
+            "state": "review_required",
+            "prepared": len(adjusted),
+            "held": len(reviews),
+            "receipt": ref,
+            "first_reviews": reviews[:10],
+        }
+    report = {
+        "schema": "alpha_edge_daily_adjusted_plan_v1",
+        "bronze_replay": sessions["bronze_replay"],
+        "sessions": sessions_ref,
+        "approval": audit_ref,
+        "assets": adjusted,
+    }
+    return {"state": "candidate_written", "manifest": put_json(s3, bucket, f"{root}/manifest.json", report)}

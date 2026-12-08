@@ -14,7 +14,15 @@ from alpha_edge.market.economic_series_registry_v3 import registry as reference_
 from alpha_edge.market.eodhd_source_v3 import load_mapping
 from alpha_edge.market.ingest_bronze_multisource import SOURCES, _run_sources
 from alpha_edge.market.lakehouse_v3.registry_v3 import load_active
-from alpha_edge.market.lakehouse_v3.storage import ROOT, LakehouseError, digest, put_json, read_json, read_object
+from alpha_edge.market.lakehouse_v3.storage import (
+    ROOT,
+    LakehouseError,
+    digest,
+    put_json,
+    read_json,
+    read_object,
+    verified_bytes,
+)
 
 DAILY_ROOT = f"{ROOT}/bronze/daily/v1"
 POLICY_KEY = f"{DAILY_ROOT}/policy.json"
@@ -32,7 +40,9 @@ def _day(value: str) -> date:
     return parsed
 
 
-def initialize(s3, bucket, *, yahoo_parent, yahoo_fallbacks, reference_version, mapping_version, initial_start):
+def initialize(
+    s3, bucket, *, yahoo_parent, yahoo_fallbacks, reference_version, mapping_version, initial_start, promotion_seed=None
+):
     """Validate and store the one-time setup for a bucket's daily runner."""
     for run_id in (yahoo_parent, *yahoo_fallbacks):
         if not provider_job.SAFE_RUN.fullmatch(run_id):
@@ -62,6 +72,16 @@ def initialize(s3, bucket, *, yahoo_parent, yahoo_fallbacks, reference_version, 
         "eodhd_mapping_version": mapping_version,
         "initial_start": {source: _day(initial_start).isoformat() for source in SOURCES if source != "yahoo"},
     }
+    if promotion_seed is not None:
+        seed = json.loads(verified_bytes(s3, bucket, promotion_seed))
+        for name, schema in (
+            ("adjustment_audit", "alpha_edge_aea94_consolidated_audit_v1"),
+            ("fx_audit", "alpha_edge_fx_reference_audit_v1"),
+        ):
+            artifact = json.loads(verified_bytes(s3, bucket, seed[name]))
+            if artifact.get("schema") != schema:
+                raise LakehouseError(f"Incompatible daily promotion seed: {name}")
+        policy["promotion_seed"] = promotion_seed
     return put_json(s3, bucket, POLICY_KEY, policy)
 
 
@@ -108,6 +128,8 @@ def _build_plan(s3, bucket, end):
         "policy_sha256": digest(policy_raw),
         "sources": {},
     }
+    if "promotion_seed" in policy:
+        plan["promotion_seed"] = policy["promotion_seed"]
     for source in SOURCES:
         identity = {}
         if source in {"yahoo", "eodhd"}:
@@ -232,6 +254,7 @@ def run(s3, bucket, *, end=None, region=provider_job.DEFAULT_REGION, workers=4, 
         "run_id": run_id,
         "end_exclusive": end,
         "plan_key": plan_key,
+        **({"promotion_seed": plan["promotion_seed"]} if "promotion_seed" in plan else {}),
         "providers": {name: {k: v for k, v in report.items() if k != "planned"} for name, report in reports.items()},
     }
 
@@ -252,6 +275,8 @@ def main():
     parser.add_argument("--reference-registry-version")
     parser.add_argument("--eodhd-mapping-version")
     parser.add_argument("--initial-start")
+    parser.add_argument("--promotion-seed-key")
+    parser.add_argument("--promotion-seed-sha256")
     args = parser.parse_args()
     s3 = boto3.client("s3", region_name=args.region)
     setup = (args.yahoo_parent_run_id, args.reference_registry_version, args.eodhd_mapping_version, args.initial_start)
@@ -261,6 +286,10 @@ def main():
         not args.promote or not args.promotion_input_key or not args.promotion_input_sha256
     ):
         parser.error("Promotion inputs require --promote and both the S3 key and SHA-256")
+    if (args.promotion_seed_key or args.promotion_seed_sha256) and (
+        not args.initialize or not args.promotion_seed_key or not args.promotion_seed_sha256
+    ):
+        parser.error("Promotion seed requires --initialize and both its S3 key and SHA-256")
     if args.initialize:
         if not all(setup) or not args.execute or args.end:
             parser.error("Initialization requires --execute and all four seed inputs, without --end")
@@ -272,6 +301,11 @@ def main():
             reference_version=args.reference_registry_version,
             mapping_version=args.eodhd_mapping_version,
             initial_start=args.initial_start,
+            promotion_seed=(
+                {"key": args.promotion_seed_key, "sha256": args.promotion_seed_sha256}
+                if args.promotion_seed_key
+                else None
+            ),
         )
         print(json.dumps(result, indent=2))
         return

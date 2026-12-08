@@ -10,6 +10,8 @@ from alpha_edge.market import (
     build_gold_returns_v3,
     build_silver_usd_v3,
     ingest_bronze_full_history,
+    prepare_daily_adjusted_v3,
+    prepare_daily_fx_v3,
     prepare_daily_silver_v3,
 )
 from alpha_edge.market.lakehouse_v3.storage import (
@@ -48,12 +50,31 @@ def run(s3, bucket, bronze, inputs_ref, workers):
         sessions = prepare_daily_silver_v3.run(s3, bucket, bronze, replay_ref, replay, workers)
         if sessions["state"] == "failed":
             return {"state": "failed", "stage": "silver_sessions", **sessions}
-        return {
-            "state": "blocked",
-            "stage": "silver",
-            "reason": "Prepared adjusted and FX inputs required",
-            "silver_sessions": sessions,
+        seed_ref = bronze.get("promotion_seed")
+        if seed_ref is None:
+            return {
+                "state": "blocked",
+                "stage": "silver",
+                "reason": "Daily promotion seed has not been configured",
+                "silver_sessions": sessions,
+            }
+        seed = json.loads(verified_bytes(s3, bucket, seed_ref))
+        try:
+            fx_ref = prepare_daily_fx_v3.build(s3, bucket, bronze, seed["fx_audit"])
+        except LakehouseError as exc:
+            return {"state": "blocked", "stage": "silver_fx", "reason": str(exc), "silver_sessions": sessions}
+        adjusted = prepare_daily_adjusted_v3.build(s3, bucket, sessions["manifest"], seed["adjustment_audit"], workers)
+        if adjusted["state"] != "candidate_written":
+            return {"state": "blocked", "stage": "silver_adjusted", "adjusted": adjusted, "fx_audit": fx_ref}
+        inputs = {
+            "schema": INPUT_SCHEMA,
+            "bronze_replay": replay_ref,
+            "end_exclusive": bronze["end_exclusive"],
+            "adjusted_plan": adjusted["manifest"],
+            "fx_audit": fx_ref,
         }
+        key = f"{prepare_daily_silver_v3.SCOPE}/inputs/{digest(json_bytes(inputs))}.json"
+        inputs_ref = put_json(s3, bucket, key, inputs)
 
     inputs = json.loads(verified_bytes(s3, bucket, inputs_ref))
     if (

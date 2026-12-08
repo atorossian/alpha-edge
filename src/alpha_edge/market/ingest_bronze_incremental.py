@@ -679,7 +679,7 @@ def ingest(
     return result
 
 
-def verify(s3: Any, bucket: str, *, fingerprint: str, run_id: str) -> dict:
+def verify(s3: Any, bucket: str, *, fingerprint: str, run_id: str, allow_partial_replay: bool = False) -> dict:
     config = json.loads(_read(s3, bucket, f"{INCREMENTAL_ROOT}/runs/{run_id}/run.json"))
     if config.get("schema") != SCHEMA_RUN or config.get("source_fingerprint") != fingerprint:
         raise BronzeIngestError("Incompatible incremental run/fingerprint")
@@ -728,7 +728,7 @@ def verify(s3: Any, bucket: str, *, fingerprint: str, run_id: str) -> dict:
         state="pass" if result["expected"] == result["committed"] else "incomplete",
     )
     if verify_revisions:
-        result["replay_candidates"] = candidates if result["state"] == "pass" else []
+        result["replay_candidates"] = candidates if result["state"] == "pass" or allow_partial_replay else []
         result["review_required"] = review
     return result
 

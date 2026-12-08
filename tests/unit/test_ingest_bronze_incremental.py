@@ -529,3 +529,62 @@ def test_calendar_watermark_blocks_gaps_and_falls_back_past_unchecked_parent(pre
     next_plan = inc.ingest(s3, BUCKET, **{**next_kwargs, "end": "2026-11-20", "execute": False})["planned"][0]
     assert next_plan["baseline_session"] == "2026-11-18"
     assert next_plan["watermark"]["expected_sessions"] == ["2026-11-19"]
+
+
+def test_revision_evidence_uses_latest_lineage_and_verifies_replay_candidates(prepared, monkeypatch):
+    s3, fingerprint, _ = prepared
+    _baseline(s3, fingerprint, monkeypatch, assets=("SPY",))
+    mapping = {"calendar_id": "NYSE", "asset_id": "EQH-SPY", "yahoo_ticker": "SPY", "source_status": "configured"}
+    monkeypatch.setattr(inc, "read_registry", lambda *_: {"source_fingerprint": fingerprint, "assets": [mapping]})
+    first_run = "bronze-revision-20261118"
+
+    def fetch(asset_id, symbol, *, batch_id, **_):
+        days = ["2026-11-12", "2026-11-13", "2026-11-16", "2026-11-17"]
+        if batch_id != first_run:
+            days += ["2026-11-18"]
+        bars = _bars(asset_id, symbol, batch_id, days)
+        bars.loc[bars["session_date"].eq("2026-11-13"), "dividends"] = 1.0
+        if batch_id != first_run:
+            bars.loc[bars["session_date"].eq("2026-11-16"), "stock_splits"] = 2.0
+        return bars, {}
+
+    monkeypatch.setattr(inc, "acquire_yahoo_bars", fetch)
+    kwargs = dict(
+        fingerprint=fingerprint,
+        run_id=first_run,
+        parent_run_id=BASE_RUN,
+        end="2026-11-18",
+        only=["SPY"],
+        detect_revisions=True,
+        watermark_registry_sha256="b" * 64,
+        retry_count=0,
+        pause_seconds=0,
+        execute=True,
+    )
+    one = inc.ingest(s3, BUCKET, **kwargs)["successes"][0]["revisions"]
+    assert one["revised_sessions"] == [{"session_date": "2026-11-13", "fields": ["dividends"]}]
+    assert one["appended_sessions"] == ["2026-11-17"]
+    second_run = "bronze-revision-20261119"
+    kwargs.update(run_id=second_run, parent_run_id=first_run, end="2026-11-19")
+    two = inc.ingest(s3, BUCKET, **kwargs)["successes"][0]["revisions"]
+    assert two["revised_sessions"] == [{"session_date": "2026-11-16", "fields": ["stock_splits"]}]
+    assert [source["run_id"] for source in two["baseline_sources"]] == [first_run, BASE_RUN]
+    verified = inc.verify(s3, BUCKET, fingerprint=fingerprint, run_id=second_run)
+    (candidate,) = verified["replay_candidates"]
+    assert candidate["earliest_affected_session"] == "2026-11-16"
+    assert candidate["revised_fields"] == ["stock_splits"]
+    assert verified["review_required"] == []
+
+
+def test_revision_evidence_holds_omissions_and_records_recovered_sessions():
+    older_days = ["2026-11-12", "2026-11-16"]
+    newer_days = ["2026-11-13", "2026-11-16", "2026-11-17"]
+    old = _bars("EQH-SPY", "SPY", BASE_RUN, older_days)
+    new = _bars("EQH-SPY", "SPY", DAILY_RUN, newer_days)
+    old["adj_close"] = new["adj_close"] = float("nan")
+    baseline = inc._overlap_rows(old, "2026-11-12", "2026-11-16")
+    evidence = inc._revision_evidence(new, baseline, "2026-11-12", "2026-11-16", [])
+    assert evidence["recovered_sessions"] == ["2026-11-13"]
+    assert evidence["missing_overlap_sessions"] == ["2026-11-12"]
+    assert evidence["revised_sessions"] == []
+    assert evidence["requires_review"]

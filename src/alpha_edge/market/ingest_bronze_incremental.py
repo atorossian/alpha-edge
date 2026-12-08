@@ -29,6 +29,7 @@ from alpha_edge.market.ingest_bronze_full_history import (
     BRONZE_ROOT,
     DEFAULT_BUCKET,
     DEFAULT_REGION,
+    REQUIRED_BARS,
     SAFE_RUN,
     SHA_RE,
     BronzeIngestError,
@@ -43,11 +44,12 @@ from alpha_edge.market.ingest_bronze_full_history import (
 )
 from alpha_edge.market.ingest_bronze_yahoo_v2 import acquire_yahoo_bars
 from alpha_edge.market.lakehouse_v3.registry_v3 import read_registry
-from alpha_edge.market.lakehouse_v3.storage import ROOT, LakehouseError, parquet_bytes, put_immutable
+from alpha_edge.market.lakehouse_v3.storage import ROOT, LakehouseError, parquet_bytes, put_immutable, verified_frame
 
 INCREMENTAL_ROOT = "market/lake_v3/bronze/incremental"
 SCHEMA_RUN = "alpha_edge_bronze_incremental_run_v1"
 SCHEMA_ASSET = "alpha_edge_bronze_incremental_asset_v1"
+REVISION_FIELDS = sorted(REQUIRED_BARS - {"asset_id", "provider_symbol", "session_date"})
 
 
 def _put_immutable(s3: Any, bucket: str, key: str, payload: bytes, content_type: str) -> None:
@@ -61,7 +63,9 @@ def _asset_prefix(run_id: str, asset_id: str) -> str:
     return f"{INCREMENTAL_ROOT}/runs/{run_id}/assets/{_digest(asset_id.encode('utf-8'))}"
 
 
-def _incremental_commit(s3: Any, bucket: str, run_id: str, record: dict, *, verify_hash: bool = False) -> dict | None:
+def _incremental_commit(
+    s3: Any, bucket: str, run_id: str, record: dict, *, verify_hash: bool = False, verify_revisions: bool = False
+) -> dict | None:
     prefix = _asset_prefix(run_id, record["asset_id"])
     blob = _get_optional(s3, bucket, prefix + "/manifest.json")
     if blob is None:
@@ -88,6 +92,12 @@ def _incremental_commit(s3: Any, bucket: str, run_id: str, record: dict, *, veri
             raise BronzeIngestError(f"Incremental Parquet row count mismatch: {key}")
         if "watermark" in manifest:
             _check_watermark(bars, manifest["baseline_session"], manifest["watermark"])
+        if verify_revisions:
+            start, end = manifest["start_inclusive"], manifest["baseline_session"]
+            parent = _revision_parent(s3, bucket, record, manifest["baseline_run_id"])
+            baseline, sources = _overlap_baseline(s3, bucket, record, parent, start, end)
+            if manifest.get("revisions") != _revision_evidence(bars, baseline, start, end, sources):
+                raise BronzeIngestError("Bronze revision evidence differs from verified parent and provider bars")
     else:
         head = s3.head_object(Bucket=bucket, Key=key)
         if head.get("ContentLength") != ref.get("bytes") or head.get("Metadata", {}).get("sha256") != ref.get("sha256"):
@@ -217,6 +227,70 @@ def _check_watermark_receipt(manifest: dict, policy: dict | None) -> None:
             raise BronzeIngestError("Incremental commit has an invalid or missing calendar watermark")
 
 
+def _overlap_rows(frame: pd.DataFrame, start: str, end: str) -> pd.DataFrame:
+    labels = frame["session_date"].astype(str)
+    window = frame.loc[labels.between(start, end), REVISION_FIELDS].copy()
+    window.index = labels.loc[window.index]
+    if window.index.has_duplicates:
+        raise BronzeIngestError("Duplicate session labels prevent a deterministic Bronze overlap comparison")
+    return window
+
+
+def _revision_parent(s3, bucket: str, record: dict, run: str) -> dict:
+    if not SAFE_RUN.fullmatch(run):
+        raise BronzeIngestError("Invalid Bronze asset revision parent")
+    receipt = _incremental_commit(s3, bucket, run, record) or _completed(
+        s3, bucket, run_id=run, record=record, verify_hash=False
+    )
+    if receipt is None:
+        raise BronzeIngestError(f"Missing Bronze asset revision parent: {run}")
+    return receipt
+
+
+def _overlap_baseline(s3, bucket: str, record: dict, receipt: dict, start: str, end: str) -> tuple[pd.DataFrame, list]:
+    """Resolve the latest recorded value per session from pinned asset lineage."""
+    windows, sources, visited = [], [], set()
+    while True:
+        run = receipt["run_id"]
+        if run in visited or len(visited) >= 100:
+            raise BronzeIngestError("Circular or excessive Bronze asset revision lineage")
+        visited.add(run)
+        ref = receipt["data"]
+        frame = verified_frame(s3, bucket, ref)
+        _check_bars(frame, record)
+        windows.append(_overlap_rows(frame, start, end))
+        sources.append({"run_id": run, "data": ref})
+        if receipt["schema"] != SCHEMA_ASSET or receipt["baseline_session"] < start:
+            break
+        receipt = _revision_parent(s3, bucket, record, receipt["baseline_run_id"])
+    baseline = pd.concat(windows)
+    return baseline.loc[~baseline.index.duplicated(keep="first")], sources
+
+
+def _revision_evidence(bars: pd.DataFrame, baseline: pd.DataFrame, start: str, end: str, sources: list) -> dict:
+    incoming = _overlap_rows(bars, start, end)
+    common = baseline.index.intersection(incoming.index).sort_values()
+    old, new = baseline.loc[common], incoming.loc[common]
+    equal = old.eq(new).fillna(False) | (old.isna() & new.isna())
+    revisions = [
+        {"session_date": day, "fields": equal.columns[~row].tolist()}
+        for day, row in equal.loc[~equal.all(axis=1)].iterrows()
+    ]
+    recovered = sorted(incoming.index.difference(baseline.index))
+    missing = sorted(baseline.index.difference(incoming.index))
+    appended = sorted(bars.loc[bars["session_date"].astype(str).gt(end), "session_date"].astype(str).unique())
+    affected = recovered + appended + [row["session_date"] for row in revisions]
+    return {
+        "baseline_sources": sources,
+        "revised_sessions": revisions,
+        "recovered_sessions": recovered,
+        "missing_overlap_sessions": missing,
+        "appended_sessions": appended,
+        "earliest_affected_session": min(affected, default=None),
+        "requires_review": bool(missing),
+    }
+
+
 def _audit(
     s3: Any, bucket: str, run_id: str, status: str, *, record: dict | None = None, details: dict | None = None
 ) -> None:
@@ -251,6 +325,7 @@ def _acquire(
     sleep: Callable[[float], None],
     ticker_factory: Callable | None,
     watermark: dict | None,
+    revision_baseline: tuple[pd.DataFrame, list] | None,
 ) -> dict:
     failure = None
     for attempt in range(retry_count + 1):
@@ -284,6 +359,10 @@ def _acquire(
                 )
             if watermark is not None:
                 _check_watermark(bars, baseline_session, watermark)
+            revisions = None
+            if revision_baseline is not None:
+                previous, sources = revision_baseline
+                revisions = _revision_evidence(bars, previous, start, baseline_session, sources)
             payload = parquet_bytes(bars)
             prefix = _asset_prefix(run_id, record["asset_id"])
             sha = _digest(payload)
@@ -309,6 +388,8 @@ def _acquire(
             }
             if watermark is not None:
                 manifest["watermark"] = watermark
+            if revisions is not None:
+                manifest["revisions"] = revisions
             _put_immutable(s3, bucket, prefix + "/manifest.json", _json_bytes(manifest), "application/json")
             _incremental_commit(s3, bucket, run_id, record, verify_hash=False)
             return manifest
@@ -331,6 +412,7 @@ def ingest(
     end: str,
     fallback_parent_run_ids: tuple[str, ...] = (),
     watermark_registry_sha256: str | None = None,
+    detect_revisions: bool = False,
     overlap_days: int = 10,
     max_staleness_days: int = 60,
     only: list[str] | None = None,
@@ -404,6 +486,10 @@ def ingest(
             "exchange_calendars_version": version("exchange-calendars"),
         }
         config["watermark_policy"] = watermark_policy
+    if detect_revisions:
+        if watermark_policy is None:
+            raise BronzeIngestError("Revision detection requires calendar-aware watermarks")
+        config["revision_policy"] = "yahoo_bounded_overlap_v1"
     if fallback_parent_run_ids:
         config["fallback_parent_run_ids"] = list(fallback_parent_run_ids)
     key = f"{INCREMENTAL_ROOT}/runs/{run_id}/run.json"
@@ -460,6 +546,9 @@ def ingest(
                         raise BronzeIngestError("No compatible configured calendar for the selected asset")
                     watermark = _session_watermark(mapping, last_session, end)
                 if execute:
+                    revision_baseline = (
+                        _overlap_baseline(s3, bucket, record, base, start, last_session) if detect_revisions else None
+                    )
                     manifest = _acquire(
                         s3,
                         bucket,
@@ -474,6 +563,7 @@ def ingest(
                         ticker_factory=ticker_factory,
                         sleep=sleep,
                         watermark=watermark,
+                        revision_baseline=revision_baseline,
                     )
                     ok.append(
                         {
@@ -482,6 +572,7 @@ def ingest(
                             "baseline_session": last_session,
                             **manifest["validation"],
                             **({"watermark": watermark} if watermark is not None else {}),
+                            **({"revisions": manifest["revisions"]} if detect_revisions else {}),
                         }
                     )
                     _audit(
@@ -580,15 +671,36 @@ def verify(s3: Any, bucket: str, *, fingerprint: str, run_id: str) -> dict:
     indexed = {a["asset_id"]: a for a in assets}
     ids = config["requested_asset_ids"]
     result = {"expected": len(ids), "committed": 0, "missing": 0, "corrupt": 0, "errors": []}
+    verify_revisions = config.get("revision_policy") == "yahoo_bounded_overlap_v1"
+    candidates, review = [], []
     for aid in ids:
         try:
             if aid not in indexed:
                 raise BronzeIngestError(f"Missing current asset identity: {aid}")
-            manifest = _incremental_commit(s3, bucket, run_id, indexed[aid], verify_hash=True)
+            manifest = _incremental_commit(
+                s3, bucket, run_id, indexed[aid], verify_hash=True, verify_revisions=verify_revisions
+            )
             if manifest is None:
                 result["missing"] += 1
             else:
                 _check_watermark_receipt(manifest, config.get("watermark_policy"))
+                if verify_revisions:
+                    evidence = manifest["revisions"]
+                    if evidence["requires_review"]:
+                        review.append(
+                            {"asset_id": aid, "missing_overlap_sessions": evidence["missing_overlap_sessions"]}
+                        )
+                    elif evidence["earliest_affected_session"] is not None:
+                        candidates.append(
+                            {
+                                "asset_id": aid,
+                                "earliest_affected_session": evidence["earliest_affected_session"],
+                                "revised_fields": sorted(
+                                    {field for row in evidence["revised_sessions"] for field in row["fields"]}
+                                ),
+                                "bronze_data": manifest["data"],
+                            }
+                        )
                 result["committed"] += 1
         except Exception as exc:
             result["corrupt"] += 1
@@ -599,6 +711,9 @@ def verify(s3: Any, bucket: str, *, fingerprint: str, run_id: str) -> dict:
         source_fingerprint=fingerprint,
         state="pass" if result["expected"] == result["committed"] else "incomplete",
     )
+    if verify_revisions:
+        result["replay_candidates"] = candidates if result["state"] == "pass" else []
+        result["review_required"] = review
     return result
 
 
@@ -625,6 +740,7 @@ def main() -> None:
                 help="Require complete expected sessions using this immutable universe registry",
             )
             command.add_argument("--overlap-days", type=int, default=10)
+            command.add_argument("--detect-revisions", action="store_true", help="Compare overlapping provider bars")
             command.add_argument("--max-staleness-days", type=int, default=60)
             command.add_argument("--only", default="", help="Comma-separated included asset selectors")
             command.add_argument("--execute", action="store_true", help="Allow immutable S3 writes")
@@ -648,6 +764,7 @@ def main() -> None:
             end=args.end,
             fallback_parent_run_ids=tuple(args.fallback_parent_run_id),
             watermark_registry_sha256=args.watermark_registry_sha256,
+            detect_revisions=args.detect_revisions,
             overlap_days=args.overlap_days,
             max_staleness_days=args.max_staleness_days,
             only=[s.strip() for s in args.only.split(",") if s.strip()] or None,

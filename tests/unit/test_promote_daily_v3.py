@@ -45,11 +45,14 @@ def scenario(monkeypatch):
     return bronze, objects
 
 
-def test_incomplete_bronze_and_missing_silver_inputs_block(scenario):
+def test_incomplete_bronze_and_missing_silver_inputs_block(monkeypatch, scenario):
+    prepare = Mock(return_value={"state": "candidate_written", "manifest": "sessions"})
+    monkeypatch.setattr(promotion.prepare_daily_silver_v3, "run", prepare)
     bronze, _ = scenario
     assert promotion.run(None, "bucket", bronze, None, 4)["stage"] == "silver"
     bronze["providers"]["eodhd"] = {"state": "completed_with_failures", "failed": 1}
     assert promotion.run(None, "bucket", bronze, None, 4)["stage"] == "bronze"
+    prepare.assert_called_once()
 
 
 def test_rejects_stale_population(scenario):

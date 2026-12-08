@@ -10,6 +10,7 @@ from alpha_edge.market import (
     build_gold_returns_v3,
     build_silver_usd_v3,
     ingest_bronze_full_history,
+    prepare_daily_silver_v3,
 )
 from alpha_edge.market.lakehouse_v3.storage import (
     ROOT,
@@ -44,7 +45,15 @@ def run(s3, bucket, bronze, inputs_ref, workers):
     if verification["review_required"]:
         return {"state": "blocked", "stage": "bronze", "reason": "Unresolved Bronze overlap review"}
     if inputs_ref is None:
-        return {"state": "blocked", "stage": "silver", "reason": "Prepared adjusted and FX inputs required"}
+        sessions = prepare_daily_silver_v3.run(s3, bucket, bronze, replay_ref, replay, workers)
+        if sessions["state"] == "failed":
+            return {"state": "failed", "stage": "silver_sessions", **sessions}
+        return {
+            "state": "blocked",
+            "stage": "silver",
+            "reason": "Prepared adjusted and FX inputs required",
+            "silver_sessions": sessions,
+        }
 
     inputs = json.loads(verified_bytes(s3, bucket, inputs_ref))
     if (

@@ -466,8 +466,8 @@ def test_current_universe_acquisition_and_fx_corrections_do_not_change_identity(
     sources = {name: bronze._source_records((root / name).read_bytes(), name) for name in bronze.SOURCE_NAMES}
     universe = {row["ticker"]: row for row in sources["universe.csv"]}
     assert len(sources["universe.csv"]) == 2208
-    assert sum(row["include"] == "1" for row in sources["universe.csv"]) == 2028
-    assert sum(row["include"] == "0" for row in sources["universe.csv"]) == 180
+    assert sum(row["include"] == "1" for row in sources["universe.csv"]) == 2023
+    assert sum(row["include"] == "0" for row in sources["universe.csv"]) == 185
     by_id = {row["asset_id"]: row for row in sources["universe.csv"]}
     assert by_id["EQH0816028bb3741194"]["include"] == "0"
     assert by_id["EQH341782fd07d43832"]["include"] == "1"
@@ -502,6 +502,16 @@ def test_current_universe_acquisition_and_fx_corrections_do_not_change_identity(
         assert manual[ticker]["yahoo_ticker"] == symbol
         assert manual[ticker]["lock_yahoo_ticker"] == "1"
     assert overrides["BKH"]["yahoo_ticker"] == "HZN"
+    historical = {row["target_row_id"] for row in sources["asset_excluded.csv"] if row["reason"] == "historical_only"}
+    for ticker in ("OCI", "TECH", "REC", "AES", "ROKU", "DV"):
+        assert universe[ticker]["include"] == "0"
+        assert universe[ticker]["row_id"] in historical
+    for ticker, asset_id, symbol in (
+        ("MGPI", "EQH04fee7d605d3a75a", "CASK"),
+        ("RAIZ4", "EQH4c059c131886d86a", "RAIZ55.SA"),
+    ):
+        assert universe[ticker]["asset_id"] == asset_id
+        assert universe[ticker]["yahoo_ticker"] == overrides[ticker]["yahoo_ticker"] == symbol
 
 
 def test_provider_revision_preserves_original_bronze_version(s3_with_snapshot):

@@ -18,16 +18,19 @@ import logging
 import time
 import uuid
 from datetime import date, datetime, timedelta, timezone
+from importlib.metadata import version
 from typing import Any, Callable
 
 import boto3
 import pandas as pd
 
+from alpha_edge.market.effective_exchange_calendars import TXSE_POLICY, effective_schedule, transfer_history
 from alpha_edge.market.ingest_bronze_full_history import (
     BRONZE_ROOT,
     DEFAULT_BUCKET,
     DEFAULT_REGION,
     SAFE_RUN,
+    SHA_RE,
     BronzeIngestError,
     _check_bars,
     _completed,
@@ -39,7 +42,8 @@ from alpha_edge.market.ingest_bronze_full_history import (
     load_universe,
 )
 from alpha_edge.market.ingest_bronze_yahoo_v2 import acquire_yahoo_bars
-from alpha_edge.market.lakehouse_v3.storage import LakehouseError, parquet_bytes, put_immutable
+from alpha_edge.market.lakehouse_v3.registry_v3 import read_registry
+from alpha_edge.market.lakehouse_v3.storage import ROOT, LakehouseError, parquet_bytes, put_immutable
 
 INCREMENTAL_ROOT = "market/lake_v3/bronze/incremental"
 SCHEMA_RUN = "alpha_edge_bronze_incremental_run_v1"
@@ -79,8 +83,11 @@ def _incremental_commit(s3: Any, bucket: str, run_id: str, record: dict, *, veri
         payload = _read(s3, bucket, key)
         if len(payload) != ref.get("bytes") or _digest(payload) != ref.get("sha256"):
             raise BronzeIngestError(f"Incremental data bytes corrupt: {key}")
-        if len(pd.read_parquet(io.BytesIO(payload))) != manifest["validation"]["rows"]:
+        bars = pd.read_parquet(io.BytesIO(payload))
+        if len(bars) != manifest["validation"]["rows"]:
             raise BronzeIngestError(f"Incremental Parquet row count mismatch: {key}")
+        if "watermark" in manifest:
+            _check_watermark(bars, manifest["baseline_session"], manifest["watermark"])
     else:
         head = s3.head_object(Bucket=bucket, Key=key)
         if head.get("ContentLength") != ref.get("bytes") or head.get("Metadata", {}).get("sha256") != ref.get("sha256"):
@@ -96,6 +103,7 @@ def _find_parent(
     *,
     fallback_parent_run_ids: tuple[str, ...] = (),
     run_configs: dict[str, dict] | None = None,
+    watermark_policy: dict | None = None,
 ) -> tuple[dict, str]:
     """Resolve the first available committed history in the pinned parent order.
 
@@ -127,9 +135,11 @@ def _find_parent(
             configs[current] = config
         config = configs[current]
         if config["schema"] == SCHEMA_RUN:
-            if record["asset_id"] in config.get("requested_asset_ids", []):
+            eligible = watermark_policy is None or config.get("watermark_policy") == watermark_policy
+            if eligible and record["asset_id"] in config.get("requested_asset_ids", []):
                 receipt = _incremental_commit(s3, bucket, current, record)
                 if receipt is not None:
+                    _check_watermark_receipt(receipt, watermark_policy)
                     return receipt, current
             parents = (config.get("parent_run_id"), *config.get("fallback_parent_run_ids", []))
             pending.extend((run_id, (*ancestors, current)) for run_id in reversed(parents))
@@ -155,6 +165,56 @@ def _window(parent_manifest: dict, *, end: str, overlap_days: int, max_staleness
             "review security/source history; refusing unbounded incremental fetch"
         )
     return (last - timedelta(days=overlap_days)).isoformat(), last.isoformat()
+
+
+def _session_watermark(mapping: dict, baseline: str, end: str) -> dict:
+    calendar = mapping["calendar_id"]
+    first = date.fromisoformat(baseline) + timedelta(days=1)
+    last = date.fromisoformat(end) - timedelta(days=1)
+    history = transfer_history(mapping["asset_id"], mapping["yahoo_ticker"])
+    if first > last:
+        days = pd.DatetimeIndex([])
+    elif calendar in {"24/7", "FOREX"}:
+        days = pd.date_range(first, last, freq="D" if calendar == "24/7" else "B")
+    else:
+        history = history or [{"effective_from": None, "calendar_id": calendar}]
+        schedule = effective_schedule(history, first, last, TXSE_POLICY)
+        if not schedule.empty and schedule["market_close"].gt(pd.Timestamp(end, tz="UTC")).any():
+            raise BronzeIngestError(f"{calendar}: requested window extends past the UTC finality cutoff")
+        days = schedule.index
+    expected = days.strftime("%Y-%m-%d").tolist()
+    return {
+        "calendar_id": calendar,
+        "expected_sessions": expected,
+        "last_complete_session": expected[-1] if expected else baseline,
+    }
+
+
+def _check_watermark(bars: pd.DataFrame, baseline: str, watermark: dict) -> None:
+    labels = bars["session_date"].astype(str)
+    if not labels.eq(baseline).any():
+        raise BronzeIngestError("Calendar coverage lacks the baseline session")
+    new = bars.loc[labels.gt(baseline)]
+    sessions = new["session_date"].astype(str)
+    expected = set(watermark["expected_sessions"])
+    missing, unexpected = sorted(expected - set(sessions)), sorted(set(sessions) - expected)
+    if missing or unexpected or sessions.duplicated().any():
+        raise BronzeIngestError(
+            f"Calendar coverage incomplete: missing={missing}, unexpected={unexpected}, "
+            f"duplicate_rows={int(sessions.duplicated(keep=False).sum())}"
+        )
+    if labels.max() != watermark["last_complete_session"]:
+        raise BronzeIngestError("Calendar watermark differs from the last observed session")
+    close = pd.to_numeric(new["close"], errors="coerce")
+    if not (close.gt(0) & close.lt(float("inf"))).fillna(False).all():
+        raise BronzeIngestError("Calendar coverage includes a new session without a valid close")
+
+
+def _check_watermark_receipt(manifest: dict, policy: dict | None) -> None:
+    if policy is not None:
+        watermark = manifest.get("watermark", {})
+        if watermark.get("last_complete_session") != manifest["validation"]["last_session"]:
+            raise BronzeIngestError("Incremental commit has an invalid or missing calendar watermark")
 
 
 def _audit(
@@ -190,6 +250,7 @@ def _acquire(
     retry_delay: float,
     sleep: Callable[[float], None],
     ticker_factory: Callable | None,
+    watermark: dict | None,
 ) -> dict:
     failure = None
     for attempt in range(retry_count + 1):
@@ -221,6 +282,8 @@ def _acquire(
                     f"{record['asset_id']}: Yahoo response lacks last committed "
                     f"session {baseline_session} in required overlap"
                 )
+            if watermark is not None:
+                _check_watermark(bars, baseline_session, watermark)
             payload = parquet_bytes(bars)
             prefix = _asset_prefix(run_id, record["asset_id"])
             sha = _digest(payload)
@@ -244,6 +307,8 @@ def _acquire(
                 "validation": validation,
                 "provenance": provenance,
             }
+            if watermark is not None:
+                manifest["watermark"] = watermark
             _put_immutable(s3, bucket, prefix + "/manifest.json", _json_bytes(manifest), "application/json")
             _incremental_commit(s3, bucket, run_id, record, verify_hash=False)
             return manifest
@@ -265,6 +330,7 @@ def ingest(
     parent_run_id: str,
     end: str,
     fallback_parent_run_ids: tuple[str, ...] = (),
+    watermark_registry_sha256: str | None = None,
     overlap_days: int = 10,
     max_staleness_days: int = 60,
     only: list[str] | None = None,
@@ -279,7 +345,10 @@ def ingest(
     run_ids = (run_id, parent_run_id, *fallback_parent_run_ids)
     if len(set(run_ids)) != len(run_ids) or not all(SAFE_RUN.fullmatch(value) for value in run_ids):
         raise BronzeIngestError("Invalid or identical run and parent-run IDs")
-    if date.fromisoformat(end) > datetime.now(timezone.utc).date():
+    final = date.fromisoformat(end)
+    if final.isoformat() != end:
+        raise BronzeIngestError("Exclusive end must be YYYY-MM-DD")
+    if final > datetime.now(timezone.utc).date():
         raise BronzeIngestError("Exclusive end date exceeds today's UTC date")
     if overlap_days < 1 or overlap_days > 30 or max_staleness_days < overlap_days or max_staleness_days > 365:
         raise BronzeIngestError("Invalid bounded lookback/staleness configuration")
@@ -318,6 +387,23 @@ def ingest(
             "repair": False,
         },
     }
+    watermark_policy = None
+    mappings = {}
+    if watermark_registry_sha256 is not None:
+        if not SHA_RE.fullmatch(watermark_registry_sha256):
+            raise BronzeIngestError("Calendar watermark registry must be a SHA-256 digest")
+        registry_key = f"{ROOT}/config/registries/registry_{watermark_registry_sha256}.json"
+        registry = read_registry(s3, bucket, registry_key, watermark_registry_sha256)
+        if registry["source_fingerprint"] != fingerprint:
+            raise BronzeIngestError("Calendar watermark registry and source snapshot differ")
+        mappings = {row["asset_id"]: row for row in registry["assets"]}
+        watermark_policy = {
+            "registry_sha256": watermark_registry_sha256,
+            "session_policy": "yahoo_daily_utc_cutoff_v1",
+            "pandas_market_calendars_version": version("pandas-market-calendars"),
+            "exchange_calendars_version": version("exchange-calendars"),
+        }
+        config["watermark_policy"] = watermark_policy
     if fallback_parent_run_ids:
         config["fallback_parent_run_ids"] = list(fallback_parent_run_ids)
     key = f"{INCREMENTAL_ROOT}/runs/{run_id}/run.json"
@@ -343,6 +429,7 @@ def ingest(
         try:
             existing = _incremental_commit(s3, bucket, run_id, record)
             if existing is not None:
+                _check_watermark_receipt(existing, watermark_policy)
                 skipped.append(record["asset_id"])
                 if execute:
                     _audit(s3, bucket, run_id, "already_committed", record=record)
@@ -354,6 +441,7 @@ def ingest(
                     record,
                     fallback_parent_run_ids=fallback_parent_run_ids,
                     run_configs=run_configs,
+                    watermark_policy=watermark_policy,
                 )
                 start, last_session = _window(
                     base,
@@ -361,6 +449,16 @@ def ingest(
                     overlap_days=overlap_days,
                     max_staleness_days=max_staleness_days,
                 )
+                watermark = None
+                if watermark_policy is not None:
+                    mapping = mappings.get(record["asset_id"], {})
+                    if (
+                        mapping.get("yahoo_ticker") != record["yahoo_ticker"]
+                        or mapping.get("source_status") != "configured"
+                        or not mapping.get("calendar_id")
+                    ):
+                        raise BronzeIngestError("No compatible configured calendar for the selected asset")
+                    watermark = _session_watermark(mapping, last_session, end)
                 if execute:
                     manifest = _acquire(
                         s3,
@@ -375,6 +473,7 @@ def ingest(
                         retry_delay=2.0,
                         ticker_factory=ticker_factory,
                         sleep=sleep,
+                        watermark=watermark,
                     )
                     ok.append(
                         {
@@ -382,6 +481,7 @@ def ingest(
                             "start_inclusive": start,
                             "baseline_session": last_session,
                             **manifest["validation"],
+                            **({"watermark": watermark} if watermark is not None else {}),
                         }
                     )
                     _audit(
@@ -407,6 +507,7 @@ def ingest(
                             "baseline_run_id": base_run,
                             "baseline_session": last_session,
                             "start_inclusive": start,
+                            **({"watermark": watermark} if watermark is not None else {}),
                         }
                     )
         except (KeyboardInterrupt, SystemExit):
@@ -487,6 +588,7 @@ def verify(s3: Any, bucket: str, *, fingerprint: str, run_id: str) -> dict:
             if manifest is None:
                 result["missing"] += 1
             else:
+                _check_watermark_receipt(manifest, config.get("watermark_policy"))
                 result["committed"] += 1
         except Exception as exc:
             result["corrupt"] += 1
@@ -518,6 +620,10 @@ def main() -> None:
                 help="Additional pinned Bronze parent when an earlier run has no asset commit (repeatable)",
             )
             command.add_argument("--end", required=True, help="Exclusive YYYY-MM-DD")
+            command.add_argument(
+                "--watermark-registry-sha256",
+                help="Require complete expected sessions using this immutable universe registry",
+            )
             command.add_argument("--overlap-days", type=int, default=10)
             command.add_argument("--max-staleness-days", type=int, default=60)
             command.add_argument("--only", default="", help="Comma-separated included asset selectors")
@@ -541,6 +647,7 @@ def main() -> None:
             parent_run_id=args.parent_run_id,
             end=args.end,
             fallback_parent_run_ids=tuple(args.fallback_parent_run_id),
+            watermark_registry_sha256=args.watermark_registry_sha256,
             overlap_days=args.overlap_days,
             max_staleness_days=args.max_staleness_days,
             only=[s.strip() for s in args.only.split(",") if s.strip()] or None,

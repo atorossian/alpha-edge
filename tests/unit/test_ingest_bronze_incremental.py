@@ -466,3 +466,66 @@ def test_fallback_does_not_hide_corrupt_primary_commit(prepared, monkeypatch):
     assert plan["planned"] == []
     assert plan["failed"] == 1
     assert "incompatible" in plan["failure_details"][0]["error"]
+
+
+@pytest.mark.parametrize(
+    ("calendar", "expected"),
+    [
+        ("NYSE", ["2026-11-25", "2026-11-27"]),
+        ("XETR", ["2026-11-25", "2026-11-26", "2026-11-27"]),
+        ("FOREX", ["2026-11-25", "2026-11-26", "2026-11-27"]),
+        ("24/7", ["2026-11-25", "2026-11-26", "2026-11-27", "2026-11-28", "2026-11-29"]),
+    ],
+)
+def test_calendar_watermark_uses_expected_sessions(calendar, expected):
+    mapping = {"calendar_id": calendar, "asset_id": "sample", "yahoo_ticker": "sample"}
+    watermark = inc._session_watermark(mapping, "2026-11-24", "2026-11-30")
+    assert watermark["expected_sessions"] == expected
+    assert watermark["last_complete_session"] == expected[-1]
+
+
+def test_calendar_watermark_blocks_gaps_and_falls_back_past_unchecked_parent(prepared, monkeypatch):
+    s3, fingerprint, _ = prepared
+    _baseline(s3, fingerprint, monkeypatch, assets=("SPY",))
+    mapping = {"calendar_id": "NYSE", "asset_id": "EQH-SPY", "yahoo_ticker": "SPY", "source_status": "configured"}
+    monkeypatch.setattr(inc, "read_registry", lambda *_: {"source_fingerprint": fingerprint, "assets": [mapping]})
+    days = ["2026-11-16", "2026-11-18"]
+
+    def fetch(asset_id, symbol, *, batch_id, **_):
+        return _bars(asset_id, symbol, batch_id, days), {}
+
+    monkeypatch.setattr(inc, "acquire_yahoo_bars", fetch)
+    kwargs = dict(
+        fingerprint=fingerprint,
+        run_id="bronze-unchecked-20261119",
+        parent_run_id=BASE_RUN,
+        end="2026-11-19",
+        only=["SPY"],
+        retry_count=0,
+        pause_seconds=0,
+        execute=True,
+    )
+    assert inc.ingest(s3, BUCKET, **kwargs)["succeeded"] == 1
+    kwargs.update(
+        run_id="bronze-watermark-20261119",
+        parent_run_id=kwargs["run_id"],
+        watermark_registry_sha256="b" * 64,
+    )
+    planned = inc.ingest(s3, BUCKET, **{**kwargs, "execute": False})["planned"][0]
+    assert planned["baseline_run_id"] == BASE_RUN
+    assert planned["watermark"]["expected_sessions"] == ["2026-11-17", "2026-11-18"]
+
+    failed = inc.ingest(s3, BUCKET, **kwargs)
+    assert failed["failed"] == 1
+    assert "missing=['2026-11-17']" in failed["failure_details"][0]["error"]
+    prefix = inc._asset_prefix(kwargs["run_id"], mapping["asset_id"])
+    assert s3.list_objects_v2(Bucket=BUCKET, Prefix=prefix)["KeyCount"] == 0
+
+    days.insert(1, "2026-11-17")
+    recovered = inc.ingest(s3, BUCKET, **kwargs)
+    assert recovered["successes"][0]["watermark"]["last_complete_session"] == "2026-11-18"
+    assert inc.verify(s3, BUCKET, fingerprint=fingerprint, run_id=kwargs["run_id"])["state"] == "pass"
+    next_kwargs = {**kwargs, "parent_run_id": kwargs["run_id"], "run_id": "bronze-watermark-20261120"}
+    next_plan = inc.ingest(s3, BUCKET, **{**next_kwargs, "end": "2026-11-20", "execute": False})["planned"][0]
+    assert next_plan["baseline_session"] == "2026-11-18"
+    assert next_plan["watermark"]["expected_sessions"] == ["2026-11-19"]

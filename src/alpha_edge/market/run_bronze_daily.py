@@ -243,6 +243,9 @@ def main():
     parser.add_argument("--end", help="Exclusive date, default is today's UTC date")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--execute", action="store_true")
+    parser.add_argument("--promote", action="store_true", help="Build and audit Silver and Gold candidates")
+    parser.add_argument("--promotion-input-key")
+    parser.add_argument("--promotion-input-sha256")
     parser.add_argument("--initialize", action="store_true", help="Write the one-time S3 policy")
     parser.add_argument("--yahoo-parent-run-id")
     parser.add_argument("--yahoo-fallback-parent-run-id", action="append", default=[])
@@ -252,6 +255,12 @@ def main():
     args = parser.parse_args()
     s3 = boto3.client("s3", region_name=args.region)
     setup = (args.yahoo_parent_run_id, args.reference_registry_version, args.eodhd_mapping_version, args.initial_start)
+    if args.promote and (not args.execute or args.initialize):
+        parser.error("--promote requires a daily --execute run")
+    if (args.promotion_input_key or args.promotion_input_sha256) and (
+        not args.promote or not args.promotion_input_key or not args.promotion_input_sha256
+    ):
+        parser.error("Promotion inputs require --promote and both the S3 key and SHA-256")
     if args.initialize:
         if not all(setup) or not args.execute or args.end:
             parser.error("Initialization requires --execute and all four seed inputs, without --end")
@@ -276,7 +285,18 @@ def main():
         workers=args.workers,
         execute=args.execute,
     )
+    if args.promote:
+        from alpha_edge.market.promote_daily_v3 import run as promote
+
+        inputs = (
+            {"key": args.promotion_input_key, "sha256": args.promotion_input_sha256}
+            if args.promotion_input_key
+            else None
+        )
+        result["promotion"] = promote(s3, args.bucket, result, inputs, args.workers)
     print(json.dumps(result, indent=2))
+    if args.promote and result["promotion"]["state"] != "candidate_pass":
+        raise SystemExit(2)
     if any(row.get("failed") or row["state"] == "provider_error" for row in result["providers"].values()):
         raise SystemExit(2)
 

@@ -67,20 +67,20 @@ def propose(source, findings):
     return candidate, release, hold
 
 
-def extreme_endpoints(source, release, dates):
-    """Keep both observations behind each flagged return out of the candidate."""
+def extreme_endpoints(source, dates):
+    """Retain originally quarantined endpoints for each flagged return."""
     expected = source.index[source.candidate_expected_session.eq(True)]
     sessions = pd.Index(pd.to_datetime(source.loc[expected, "session_date"]))
     positions = sessions.get_indexer(pd.to_datetime(sorted(dates)))
     if (positions <= 0).any():
         raise ValueError("Flagged return has no identifiable predecessor")
-    endpoints = expected[sorted(set(positions) | set(positions - 1))]
-    already_quarantined = source.historical_quarantine.eq(True)
-    protected = endpoints[~(release | already_quarantined).loc[endpoints].to_numpy()]
-    if len(protected):
-        days = source.loc[protected, "session_date"].astype(str).tolist()
-        raise ValueError(f"Flagged return touches an observation outside original quarantine: {days}")
-    return endpoints
+    quarantined = source.loc[expected, "historical_quarantine"].eq(True).to_numpy()
+    uncovered = ~(quarantined[positions] | quarantined[positions - 1])
+    if uncovered.any():
+        days = sessions[positions[uncovered]].strftime("%Y-%m-%d").tolist()
+        raise ValueError(f"Flagged return has no endpoint in original quarantine: {days}")
+    endpoints = sorted(set(positions) | set(positions - 1))
+    return expected[endpoints][quarantined[endpoints]]
 
 
 def compare_existing(old, new):
@@ -252,7 +252,7 @@ def run(s3, bucket, run_id, workers=4, execute=False, only=None, extreme_receipt
             if report["quarantined_rows"] != inventory[aid]["finding_counts"]["HISTORICAL_QUARANTINE"]:
                 raise ValueError("Quarantine row inventory mismatch")
             if aid in review:
-                endpoints = extreme_endpoints(source, release, review[aid])
+                endpoints = extreme_endpoints(source, review[aid])
                 candidate.loc[endpoints, "historical_quarantine"] = True
                 release.loc[endpoints] = False
                 report["flagged_return_sessions"] = len(review[aid])

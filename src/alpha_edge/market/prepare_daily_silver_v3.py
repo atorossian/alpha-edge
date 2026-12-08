@@ -9,6 +9,7 @@ from alpha_edge.market import ingest_bronze_incremental as bronze
 from alpha_edge.market.build_silver_sessions_v3 import prepare_session_candidate
 from alpha_edge.market.effective_exchange_calendars import TXSE_POLICY, transfer_history
 from alpha_edge.market.lakehouse_v3.registry_v3 import read_registry
+from alpha_edge.market.yahoo_ticker_transitions import for_record
 from alpha_edge.market.lakehouse_v3.storage import (
     ROOT,
     LakehouseError,
@@ -26,6 +27,7 @@ SCOPE = f"{ROOT}/silver/daily/v1"
 def assemble_history(s3, bucket, asset, receipt):
     """Use the newest verified observation per session, back to a full seed."""
     frames, lineage, visited = [], [], set()
+    transition = for_record(asset)
     while True:
         run_id = receipt["run_id"]
         if run_id in visited:
@@ -33,9 +35,16 @@ def assemble_history(s3, bucket, asset, receipt):
         visited.add(run_id)
         ref = receipt["data"]
         frame = verified_frame(s3, bucket, ref)
-        checked = bronze._check_bars(frame, asset)
+        symbol = receipt.get("provider_symbol", asset.get("yahoo_ticker"))
+        checked = bronze._check_bars(frame, {**asset, "yahoo_ticker": symbol})
         if checked["duplicate_session_rows"] or checked["rows"] != receipt["validation"]["rows"]:
             raise LakehouseError(f"Invalid Bronze session counts in {run_id} for {asset['asset_id']}")
+        if transition is not None:
+            labels = frame.session_date.astype(str)
+            if symbol == transition.predecessor:
+                frame = frame.loc[labels.lt(transition.effective)]
+            elif symbol == transition.successor:
+                frame = frame.loc[labels.ge(transition.effective)]
         frames.append(frame)
         lineage.append({"run_id": run_id, "data": ref})
         if receipt["schema"] != bronze.SCHEMA_ASSET:
@@ -102,6 +111,7 @@ def run(s3, bucket, daily, replay_ref, replay, workers):
             symbol=asset["yahoo_ticker"],
             calendar_id=calendar_id,
             end_exclusive=daily["end_exclusive"],
+            ticker_transition=for_record(asset),
             calendar_history=history,
             txse_policy=TXSE_POLICY,
         )

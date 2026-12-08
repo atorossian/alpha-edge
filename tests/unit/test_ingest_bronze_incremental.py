@@ -613,3 +613,53 @@ def test_parallel_workers_commit_both_assets_and_resume_serially(prepared, monke
     assert inc.ingest(s3, BUCKET, **options, workers=2)["succeeded"] == 2
     assert inc.ingest(s3, BUCKET, **options, workers=1)["already_committed"] == 2
     assert inc.verify(s3, BUCKET, fingerprint=fingerprint, run_id=DAILY_RUN)["state"] == "pass"
+
+
+def test_ticker_transition_uses_pinned_predecessor_and_keeps_raw_successor(s3, monkeypatch):
+    aid = "EQH04fee7d605d3a75a"
+    record = {"asset_id": aid, "ticker": "CASK", "yahoo_ticker": "CASK", "currency_hint": "USD"}
+    old = {**record, "ticker": "MGPI", "yahoo_ticker": "MGPI"}
+    monkeypatch.setattr(full, "datetime", inc.datetime)
+    monkeypatch.setattr(
+        full, "load_universe", lambda *_: ([old], {"source_git_commit": "a", "included": 1, "universe_total": 1})
+    )
+    monkeypatch.setattr(
+        full,
+        "acquire_yahoo_bars",
+        lambda asset_id, symbol, batch_id, **_: (_bars(asset_id, symbol, batch_id, ["2026-10-30"]), {}),
+    )
+    full.ingest(s3, BUCKET, fingerprint=FINGERPRINT, run_id=BASE_RUN, end="2026-11-17", execute=True)
+    monkeypatch.setattr(inc, "load_universe", lambda *_: ([record], {"source_git_commit": "b"}))
+    monkeypatch.setattr(
+        inc,
+        "read_registry",
+        lambda *_: {
+            "source_fingerprint": FINGERPRINT,
+            "assets": [{**record, "calendar_id": "NYSE", "source_status": "configured"}],
+        },
+    )
+
+    def acquire(asset_id, symbol, *, start, batch_id, **_):
+        assert (start, symbol) == ("2026-11-02", "CASK")
+        return _bars(asset_id, symbol, batch_id, ["2026-11-02", "2026-11-03"]), {}
+
+    monkeypatch.setattr(inc, "acquire_yahoo_bars", acquire)
+    report = inc.ingest(
+        s3,
+        BUCKET,
+        fingerprint=FINGERPRINT,
+        run_id=DAILY_RUN,
+        parent_run_id=BASE_RUN,
+        end="2026-11-04",
+        watermark_registry_sha256="b" * 64,
+        detect_revisions=True,
+        execute=True,
+    )
+    assert report["failed"] == 0
+    verified = inc.verify(s3, BUCKET, fingerprint=FINGERPRINT, run_id=DAILY_RUN)
+    assert verified["state"] == "pass"
+    from alpha_edge.market.prepare_daily_silver_v3 import assemble_history
+
+    receipt = inc._incremental_commit(s3, BUCKET, DAILY_RUN, record)
+    bars, _ = assemble_history(s3, BUCKET, record, receipt)
+    assert bars.provider_symbol.tolist() == ["MGPI", "CASK", "CASK"]

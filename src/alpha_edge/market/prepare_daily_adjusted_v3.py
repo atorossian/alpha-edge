@@ -19,6 +19,7 @@ from alpha_edge.market.lakehouse_v3.storage import (
     verified_frame,
 )
 from alpha_edge.market.prepare_daily_silver_v3 import SCOPE
+from alpha_edge.market.yahoo_ticker_transitions import for_record
 
 
 def append_unchanged(prior, prior_calendar, bars, calendar, findings):
@@ -27,12 +28,22 @@ def append_unchanged(prior, prior_calendar, bars, calendar, findings):
     bars = bars.set_index("session_date").sort_index()
     calendar = calendar.set_index("session_date").sort_index()
     prior_calendar = prior_calendar.set_index("session_date").sort_index()
+    transition = for_record({"asset_id": bars.asset_id.iloc[-1], "yahoo_ticker": bars.provider_symbol.iloc[-1]})
+    if transition is not None and transition.hold_return:
+        prior = prior.loc[prior.index < transition.effective]
+        if prior.empty:
+            raise LakehouseError("Missing audited history before the quote-basis transition")
     boundary = prior.index.max()
     raw_prior = prior.loc[prior.candidate_origin.ne("manual_observation")]
     prefix = bars.loc[bars.index <= boundary]
     fields = [*REVISION_FIELDS, "provider_symbol", "asset_id"]
+    comparison = raw_prior[fields].copy()
+    if transition is not None and not transition.hold_return:
+        # The prior snapshot may have attributed the same bars to the retired ticker.
+        relabeled = (comparison.index >= transition.effective) & comparison.provider_symbol.eq(transition.predecessor)
+        comparison.loc[relabeled, "provider_symbol"] = transition.successor
     try:
-        pd.testing.assert_frame_equal(raw_prior[fields], prefix[fields], check_dtype=False, check_exact=True)
+        pd.testing.assert_frame_equal(comparison, prefix[fields], check_dtype=False, check_exact=True)
     except AssertionError as exc:
         raise LakehouseError("Historical Bronze evidence changed and requires an updated adjustment approval") from exc
 
@@ -69,6 +80,10 @@ def append_unchanged(prior, prior_calendar, bars, calendar, findings):
         historical_quarantine=False,
         production_eligible=False,
     )
+    if transition is not None and transition.hold_return:
+        boundary_rows = suffix.index[(suffix.index >= transition.effective) & suffix.candidate_expected_session]
+        if not boundary_rows.empty:
+            suffix.loc[boundary_rows[0], "candidate_residual_boundary_review"] = True
     frame = pd.concat([prior, suffix], sort=False)
     frame["session_date"] = frame.index
     cal = pd.concat([existing_calendar, new_calendar])

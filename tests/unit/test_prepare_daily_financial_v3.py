@@ -57,7 +57,7 @@ def append_case():
     for name in adjusted.OHLC:
         prior[f"candidate_{name}"] = prior[name]
     cal = bars[["session_date"]].assign(is_expected_session=True, ohlc_eligible=True, calendar_exception_review=False)
-    return prior, cal.iloc[:2], bars, cal, pd.DataFrame(columns=["issue", "session_date"])
+    return prior, cal.iloc[:2].copy(), bars, cal, pd.DataFrame(columns=["issue", "session_date"])
 
 
 def test_append_retains_approved_cash_and_historical_returns(append_case):
@@ -76,3 +76,20 @@ def test_append_holds_changed_evidence(append_case, index, field, message):
     append_case[2].loc[index, field] = 2
     with pytest.raises(LakehouseError, match=message):
         adjusted.append_unchanged(*append_case)
+
+
+def test_raiz_quote_basis_transition_breaks_only_boundary_return(append_case):
+    prior, prior_cal, bars, cal, findings = append_case
+    sessions = ["2026-11-02", "2026-11-03", "2026-11-04"]
+    for frame in (prior, prior_cal, bars, cal):
+        frame["session_date"] = sessions[: len(frame)]
+    for frame in (prior, bars):
+        frame["asset_id"] = "EQH4c059c131886d86a"
+        frame["currency_original"] = "BRL"
+        frame["provider_symbol"] = "RAIZ4.SA"
+    bars.loc[1:, "provider_symbol"] = "RAIZ55.SA"
+    out, _ = adjusted.append_unchanged(prior, prior_cal, bars, cal, findings)
+    assert out.provider_symbol.tolist() == ["RAIZ4.SA", "RAIZ55.SA", "RAIZ55.SA"]
+    assert out.candidate_residual_boundary_review.tolist() == [False, True, False]
+    assert pd.isna(out.candidate_total_return.iloc[1])
+    assert out.candidate_total_return.iloc[2] == pytest.approx(1.2 / 1.1 - 1)

@@ -24,6 +24,7 @@ from typing import Any, Callable
 import boto3
 import pandas as pd
 
+from alpha_edge.market.yahoo_ticker_transitions import for_record
 from alpha_edge.market.effective_exchange_calendars import TXSE_POLICY, effective_schedule, transfer_history
 from alpha_edge.market.ingest_bronze_full_history import (
     BRONZE_ROOT,
@@ -85,15 +86,30 @@ def _incremental_commit(
     key = ref.get("key", "")
     if not key.startswith(prefix + "/objects/") or not key.endswith(".parquet"):
         raise BronzeIngestError(f"Unsafe incremental S3 data reference: {key}")
+    transition = for_record(record)
+    if manifest.get("ticker_transition") and (
+        transition is None
+        or manifest["ticker_transition"] != transition_proof(transition)
+        or manifest["start_inclusive"] != transition.effective
+        or manifest["baseline_session"] != transition_anchor(transition)
+    ):
+        raise BronzeIngestError("Invalid Yahoo ticker transition receipt")
     if verify_hash:
         payload = _read(s3, bucket, key)
         if len(payload) != ref.get("bytes") or _digest(payload) != ref.get("sha256"):
             raise BronzeIngestError(f"Incremental data bytes corrupt: {key}")
         bars = pd.read_parquet(io.BytesIO(payload))
+        if manifest.get("ticker_transition") and bars.session_date.astype(str).lt(transition.effective).any():
+            raise BronzeIngestError("Ticker transition data precedes its effective session")
         if len(bars) != manifest["validation"]["rows"]:
             raise BronzeIngestError(f"Incremental Parquet row count mismatch: {key}")
         if "watermark" in manifest:
-            _check_watermark(bars, manifest["baseline_session"], manifest["watermark"])
+            _check_watermark(
+                bars,
+                manifest["baseline_session"],
+                manifest["watermark"],
+                require_baseline=not manifest.get("ticker_transition"),
+            )
         if verify_revisions:
             start, end = manifest["start_inclusive"], manifest["baseline_session"]
             parent = _revision_parent(s3, bucket, record, manifest["baseline_run_id"])
@@ -149,14 +165,14 @@ def _find_parent(
         if config["schema"] == SCHEMA_RUN:
             eligible = watermark_policy is None or config.get("watermark_policy") == watermark_policy
             if eligible and record["asset_id"] in config.get("requested_asset_ids", []):
-                receipt = _incremental_commit(s3, bucket, current, record)
+                receipt = _history_receipt(s3, bucket, record, current, incremental=True)
                 if receipt is not None:
                     _check_watermark_receipt(receipt, watermark_policy)
                     return receipt, current
             parents = (config.get("parent_run_id"), *config.get("fallback_parent_run_ids", []))
             pending.extend((run_id, (*ancestors, current)) for run_id in reversed(parents))
         elif record["asset_id"] in config.get("requested_asset_ids", []):
-            receipt = _completed(s3, bucket, run_id=current, record=record, verify_hash=False)
+            receipt = _history_receipt(s3, bucket, record, current, incremental=False)
             if receipt is not None:
                 return receipt, current
     raise BronzeIngestError(f"No baseline commit for {record['asset_id']} in pinned Bronze parent runs")
@@ -202,9 +218,9 @@ def _session_watermark(mapping: dict, baseline: str, end: str) -> dict:
     }
 
 
-def _check_watermark(bars: pd.DataFrame, baseline: str, watermark: dict) -> None:
+def _check_watermark(bars: pd.DataFrame, baseline: str, watermark: dict, *, require_baseline=True) -> None:
     labels = bars["session_date"].astype(str)
-    if not labels.eq(baseline).any():
+    if require_baseline and not labels.eq(baseline).any():
         raise BronzeIngestError("Calendar coverage lacks the baseline session")
     new = bars.loc[labels.gt(baseline)]
     sessions = new["session_date"].astype(str)
@@ -238,11 +254,36 @@ def _overlap_rows(frame: pd.DataFrame, start: str, end: str) -> pd.DataFrame:
     return window
 
 
+def transition_anchor(transition):
+    return (date.fromisoformat(transition.effective) - timedelta(days=1)).isoformat()
+
+
+def transition_proof(transition):
+    return {"predecessor": transition.predecessor, "effective": transition.effective}
+
+
+def _history_receipt(s3, bucket, record, run, *, incremental):
+    # Read the stored identity before asking the existing loader to verify the receipt.
+    transition = for_record(record)
+    if transition is not None:
+        prefix = (
+            _asset_prefix(run, record["asset_id"])
+            if incremental
+            else f"{BRONZE_ROOT}/runs/{run}/assets/{_digest(record['asset_id'].encode())}"
+        )
+        stored = _get_optional(s3, bucket, f"{prefix}/manifest.json")
+        if stored is not None and json.loads(stored).get("provider_symbol") == transition.predecessor:
+            record = {**record, "yahoo_ticker": transition.predecessor}
+    if incremental:
+        return _incremental_commit(s3, bucket, run, record)
+    return _completed(s3, bucket, run_id=run, record=record, verify_hash=False)
+
+
 def _revision_parent(s3, bucket: str, record: dict, run: str) -> dict:
     if not SAFE_RUN.fullmatch(run):
         raise BronzeIngestError("Invalid Bronze asset revision parent")
-    receipt = _incremental_commit(s3, bucket, run, record) or _completed(
-        s3, bucket, run_id=run, record=record, verify_hash=False
+    receipt = _history_receipt(s3, bucket, record, run, incremental=True) or _history_receipt(
+        s3, bucket, record, run, incremental=False
     )
     if receipt is None:
         raise BronzeIngestError(f"Missing Bronze asset revision parent: {run}")
@@ -259,7 +300,11 @@ def _overlap_baseline(s3, bucket: str, record: dict, receipt: dict, start: str, 
         visited.add(run)
         ref = receipt["data"]
         frame = verified_frame(s3, bucket, ref)
-        _check_bars(frame, record)
+        symbol = receipt["provider_symbol"]
+        _check_bars(frame, {**record, "yahoo_ticker": symbol})
+        transition = for_record(record)
+        if transition is not None and symbol == transition.predecessor:
+            frame = frame.loc[frame.session_date.astype(str).lt(transition.effective)]
         windows.append(_overlap_rows(frame, start, end))
         sources.append({"run_id": run, "data": ref})
         if receipt["schema"] != SCHEMA_ASSET or receipt["baseline_session"] < start:
@@ -329,6 +374,7 @@ def _acquire(
     watermark: dict | None,
     revision_baseline: tuple[pd.DataFrame, list] | None,
     pace: Callable[[], None] | None,
+    ticker_transition=None,
 ) -> dict:
     failure = None
     for attempt in range(retry_count + 1):
@@ -357,13 +403,13 @@ def _acquire(
                 )
             validation["new_rows_since_baseline"] = int(sessions.gt(baseline_session).sum())
             validation["overlap_rows"] = int(sessions.le(baseline_session).sum())
-            if not sessions.eq(baseline_session).any():
+            if ticker_transition is None and not sessions.eq(baseline_session).any():
                 raise BronzeIngestError(
                     f"{record['asset_id']}: Yahoo response lacks last committed "
                     f"session {baseline_session} in required overlap"
                 )
             if watermark is not None:
-                _check_watermark(bars, baseline_session, watermark)
+                _check_watermark(bars, baseline_session, watermark, require_baseline=ticker_transition is None)
             revisions = None
             if revision_baseline is not None:
                 previous, sources = revision_baseline
@@ -391,6 +437,8 @@ def _acquire(
                 "validation": validation,
                 "provenance": provenance,
             }
+            if ticker_transition is not None:
+                manifest["ticker_transition"] = transition_proof(ticker_transition)
             if watermark is not None:
                 manifest["watermark"] = watermark
             if revisions is not None:
@@ -540,12 +588,19 @@ def ingest(
                     run_configs=run_configs,
                     watermark_policy=watermark_policy,
                 )
+                transition = for_record(record)
+                crossing = transition is not None and base.get("provider_symbol") == transition.predecessor
+                if crossing and watermark_policy is None:
+                    raise BronzeIngestError("Ticker transition requires verified calendar coverage")
+                parent_window = {"validation": {"last_session": transition_anchor(transition)}} if crossing else base
                 start, last_session = _window(
-                    base,
+                    parent_window,
                     end=end,
                     overlap_days=overlap_days,
                     max_staleness_days=max_staleness_days,
                 )
+                if transition is not None:
+                    start = max(start, transition.effective)
                 watermark = None
                 if watermark_policy is not None:
                     mapping = mappings.get(record["asset_id"], {})
@@ -576,6 +631,7 @@ def ingest(
                         watermark=watermark,
                         revision_baseline=revision_baseline,
                         pace=pace,
+                        ticker_transition=transition if crossing else None,
                     )
                     ok.append(
                         {

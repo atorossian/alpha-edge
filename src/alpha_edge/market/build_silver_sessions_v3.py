@@ -139,6 +139,7 @@ def prepare_session_candidate(
     end_exclusive: str | None = None,
     calendar_history: list[dict] | None = None,
     txse_policy: dict | None = None,
+    ticker_transition=None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
     """Preserve every source observation and emit explicit findings.
 
@@ -163,7 +164,16 @@ def prepare_session_candidate(
     }
     if missing := needed - set(bronze):
         raise SilverSessionError(f"Bronze columns missing: {sorted(missing)}")
-    if bronze.empty or not bronze["asset_id"].eq(asset_id).all() or not bronze["provider_symbol"].eq(symbol).all():
+    expected_symbol = symbol
+    if ticker_transition is not None:
+        expected_symbol = pd.Series(symbol, index=bronze.index).where(
+            bronze.session_date.astype(str).ge(ticker_transition.effective), ticker_transition.predecessor
+        )
+    if (
+        bronze.empty
+        or not bronze["asset_id"].eq(asset_id).all()
+        or not bronze["provider_symbol"].eq(expected_symbol).all()
+    ):
         raise SilverSessionError("Empty Bronze input or wrong canonical asset/provider identity")
 
     out = bronze.copy(deep=True).reset_index(drop=True)

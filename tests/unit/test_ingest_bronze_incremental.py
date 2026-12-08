@@ -123,7 +123,7 @@ def _bars(asset_id, symbol, batch_id, dates):
     )
 
 
-def _baseline(s3, fingerprint, monkeypatch, *, assets=("SPY", "BKH")):
+def _baseline(s3, fingerprint, monkeypatch, *, assets=("SPY", "BKH"), run_id=BASE_RUN):
     def fake_history(asset_id, symbol, *, full_history, end, start, batch_id, **_):
         assert full_history is True
         assert start is None
@@ -134,7 +134,7 @@ def _baseline(s3, fingerprint, monkeypatch, *, assets=("SPY", "BKH")):
         s3,
         BUCKET,
         fingerprint=fingerprint,
-        run_id=BASE_RUN,
+        run_id=run_id,
         end="2026-11-17",
         execute=True,
         only=list(assets),
@@ -385,3 +385,84 @@ def test_bounded_request_respects_end_exclusive():
     assert baseline == "2026-11-16"
     with pytest.raises(BronzeIngestError, match="not before"):
         inc._window(prior, end="2026-11-16", overlap_days=7, max_staleness_days=60)
+
+
+def test_split_baseline_dry_run_and_partial_retry(prepared, monkeypatch):
+    s3, fingerprint, _ = prepared
+    fallback = "bronze-hzn-baseline-20261117"
+    _baseline(s3, fingerprint, monkeypatch, assets=("SPY",))
+    _baseline(s3, fingerprint, monkeypatch, assets=("BKH",), run_id=fallback)
+    calls = []
+
+    def fetch(asset_id, symbol, *, batch_id, **_):
+        days = ["2026-11-16", "2026-11-17"]
+        if symbol == "HZN" and symbol not in calls:
+            days.append("2026-11-18")  # End is exclusive.
+        calls.append(symbol)
+        return _bars(asset_id, symbol, batch_id, days), {}
+
+    monkeypatch.setattr(inc, "acquire_yahoo_bars", fetch)
+    kwargs = dict(
+        fingerprint=fingerprint,
+        run_id=DAILY_RUN,
+        parent_run_id=BASE_RUN,
+        fallback_parent_run_ids=(fallback,),
+        end="2026-11-18",
+        retry_count=0,
+        pause_seconds=0,
+    )
+    run_prefix = f"{inc.INCREMENTAL_ROOT}/runs/{DAILY_RUN}/"
+    plan = inc.ingest(s3, BUCKET, **kwargs)
+    assert plan["failed"] == 0
+    assert {row["provider_symbol"]: row["baseline_run_id"] for row in plan["planned"]} == {
+        "SPY": BASE_RUN,
+        "HZN": fallback,
+    }
+    assert calls == []
+    assert s3.list_objects_v2(Bucket=BUCKET, Prefix=run_prefix)["KeyCount"] == 0
+
+    first = inc.ingest(s3, BUCKET, **kwargs, execute=True)
+    assert (first["succeeded"], first["failed"]) == (1, 1)
+    assert "outside the requested window" in first["failure_details"][0]["error"]
+    assert inc.verify(s3, BUCKET, fingerprint=fingerprint, run_id=DAILY_RUN)["missing"] == 1
+
+    next_day = inc.ingest(
+        s3,
+        BUCKET,
+        fingerprint=fingerprint,
+        run_id="bronze-day-20261119",
+        parent_run_id=DAILY_RUN,
+        end="2026-11-19",
+    )
+    assert {row["provider_symbol"]: row["baseline_run_id"] for row in next_day["planned"]} == {
+        "SPY": DAILY_RUN,
+        "HZN": fallback,
+    }
+
+    resumed = inc.ingest(s3, BUCKET, **kwargs, execute=True)
+    assert (resumed["succeeded"], resumed["already_committed"], resumed["failed"]) == (1, 1, 0)
+    assert sorted(calls[:2]) == ["HZN", "SPY"]
+    assert calls[2:] == ["HZN"]
+    assert inc.verify(s3, BUCKET, fingerprint=fingerprint, run_id=DAILY_RUN)["state"] == "pass"
+
+
+def test_fallback_does_not_hide_corrupt_primary_commit(prepared, monkeypatch):
+    s3, fingerprint, _ = prepared
+    fallback = "bronze-spy-baseline-20261117"
+    _baseline(s3, fingerprint, monkeypatch, assets=("SPY",))
+    _baseline(s3, fingerprint, monkeypatch, assets=("SPY",), run_id=fallback)
+    prefix = full._target_prefix(BASE_RUN, "EQH-SPY")
+    s3.put_object(Bucket=BUCKET, Key=prefix + "/manifest.json", Body=b"{}")
+    plan = inc.ingest(
+        s3,
+        BUCKET,
+        fingerprint=fingerprint,
+        run_id=DAILY_RUN,
+        parent_run_id=BASE_RUN,
+        fallback_parent_run_ids=(fallback,),
+        end="2026-11-18",
+        only=["SPY"],
+    )
+    assert plan["planned"] == []
+    assert plan["failed"] == 1
+    assert "incompatible" in plan["failure_details"][0]["error"]

@@ -88,41 +88,56 @@ def _incremental_commit(s3: Any, bucket: str, run_id: str, record: dict, *, veri
     return manifest
 
 
-def _find_parent(s3: Any, bucket: str, parent_run_id: str, record: dict) -> tuple[dict, str]:
-    """Resolve most recent committed history by walking only explicitly pinned runs.
+def _find_parent(
+    s3: Any,
+    bucket: str,
+    parent_run_id: str,
+    record: dict,
+    *,
+    fallback_parent_run_ids: tuple[str, ...] = (),
+    run_configs: dict[str, dict] | None = None,
+) -> tuple[dict, str]:
+    """Resolve the first available committed history in the pinned parent order.
 
     No silent source-ticker substitutions and no old v1/v2 market lake reads.
     """
-    seen = set()
-    current = parent_run_id
-    while current:
-        if current in seen or len(seen) >= 100 or not SAFE_RUN.fullmatch(current):
+    configs = {} if run_configs is None else run_configs
+    searched = set()
+    pending = [(run_id, ()) for run_id in reversed((parent_run_id, *fallback_parent_run_ids))]
+    while pending:
+        current, ancestors = pending.pop()
+        if not isinstance(current, str) or not SAFE_RUN.fullmatch(current) or current in ancestors:
             raise BronzeIngestError(f"Circular/invalid Bronze parent run lineage: {current}")
-        seen.add(current)
-        new_run = _get_optional(s3, bucket, f"{INCREMENTAL_ROOT}/runs/{current}/run.json")
-        if new_run is not None:
-            config = json.loads(new_run)
-            if config.get("schema") != SCHEMA_RUN:
-                raise BronzeIngestError(f"Unrecognized incremental parent run schema: {current}")
+        if current in searched:
+            continue
+        if len(searched) >= 100:
+            raise BronzeIngestError(f"Bronze parent lineage exceeds 100 runs: {current}")
+        searched.add(current)
+        if current not in configs:
+            raw = _get_optional(s3, bucket, f"{INCREMENTAL_ROOT}/runs/{current}/run.json")
+            schema = SCHEMA_RUN
+            if raw is None:
+                raw = _get_optional(s3, bucket, f"{BRONZE_ROOT}/runs/{current}/run.json")
+                schema = "alpha_edge_full_history_run_v1"
+            if raw is None:
+                raise BronzeIngestError(f"Missing pinned Bronze parent run: {current}")
+            config = json.loads(raw)
+            if config.get("schema") != schema or config.get("run_id") != current:
+                raise BronzeIngestError(f"Unrecognized Bronze parent run configuration: {current}")
+            configs[current] = config
+        config = configs[current]
+        if config["schema"] == SCHEMA_RUN:
             if record["asset_id"] in config.get("requested_asset_ids", []):
                 receipt = _incremental_commit(s3, bucket, current, record)
                 if receipt is not None:
                     return receipt, current
-            current = config.get("parent_run_id")
-            continue
-        old_run = _get_optional(s3, bucket, f"{BRONZE_ROOT}/runs/{current}/run.json")
-        if old_run is None:
-            raise BronzeIngestError(f"Missing pinned Bronze parent run: {current}")
-        config = json.loads(old_run)
-        if config.get("schema") != "alpha_edge_full_history_run_v1":
-            raise BronzeIngestError(f"Unrecognized full-history parent run schema: {current}")
-        if record["asset_id"] not in config.get("requested_asset_ids", []):
-            raise BronzeIngestError(f"No baseline for {record['asset_id']} in full-history run {current}")
-        receipt = _completed(s3, bucket, run_id=current, record=record, verify_hash=False)
-        if receipt is None:
-            raise BronzeIngestError(f"Missing committed baseline for {record['asset_id']} in {current}")
-        return receipt, current
-    raise BronzeIngestError(f"No committed Bronze parent for {record['asset_id']}")
+            parents = (config.get("parent_run_id"), *config.get("fallback_parent_run_ids", []))
+            pending.extend((run_id, (*ancestors, current)) for run_id in reversed(parents))
+        elif record["asset_id"] in config.get("requested_asset_ids", []):
+            receipt = _completed(s3, bucket, run_id=current, record=record, verify_hash=False)
+            if receipt is not None:
+                return receipt, current
+    raise BronzeIngestError(f"No baseline commit for {record['asset_id']} in pinned Bronze parent runs")
 
 
 def _window(parent_manifest: dict, *, end: str, overlap_days: int, max_staleness_days: int) -> tuple[str, str]:
@@ -191,6 +206,14 @@ def _acquire(
             )
             validation = _check_bars(bars, record)
             sessions = bars["session_date"].astype(str)
+            try:
+                canonical_dates = all(date.fromisoformat(day).isoformat() == day for day in sessions.unique())
+            except ValueError as exc:
+                raise BronzeIngestError("Yahoo response contains an invalid session date") from exc
+            if not canonical_dates or sessions.lt(start).any() or sessions.ge(end).any():
+                raise BronzeIngestError(
+                    f"Yahoo response contains sessions outside the requested window [{start}, {end})"
+                )
             validation["new_rows_since_baseline"] = int(sessions.gt(baseline_session).sum())
             validation["overlap_rows"] = int(sessions.le(baseline_session).sum())
             if not sessions.eq(baseline_session).any():
@@ -241,6 +264,7 @@ def ingest(
     run_id: str,
     parent_run_id: str,
     end: str,
+    fallback_parent_run_ids: tuple[str, ...] = (),
     overlap_days: int = 10,
     max_staleness_days: int = 60,
     only: list[str] | None = None,
@@ -252,7 +276,8 @@ def ingest(
     sleep: Callable[[float], None] = time.sleep,
 ) -> dict:
     """Acquire only bounded Yahoo windows; no 'period=max' code path."""
-    if not SAFE_RUN.fullmatch(run_id) or not SAFE_RUN.fullmatch(parent_run_id) or run_id == parent_run_id:
+    run_ids = (run_id, parent_run_id, *fallback_parent_run_ids)
+    if len(set(run_ids)) != len(run_ids) or not all(SAFE_RUN.fullmatch(value) for value in run_ids):
         raise BronzeIngestError("Invalid or identical run and parent-run IDs")
     if date.fromisoformat(end) > datetime.now(timezone.utc).date():
         raise BronzeIngestError("Exclusive end date exceeds today's UTC date")
@@ -293,6 +318,8 @@ def ingest(
             "repair": False,
         },
     }
+    if fallback_parent_run_ids:
+        config["fallback_parent_run_ids"] = list(fallback_parent_run_ids)
     key = f"{INCREMENTAL_ROOT}/runs/{run_id}/run.json"
     prior = _get_optional(s3, bucket, key)
     if prior is not None:
@@ -300,18 +327,8 @@ def ingest(
             raise BronzeIngestError("Existing incremental run ID has different immutable configuration")
     elif execute:
         _put_immutable(s3, bucket, key, _json_bytes(config), "application/json")
-    if not execute:
-        return {
-            "state": "dry_run",
-            "selected": len(selection),
-            "writes": 0,
-            "parent_run_id": parent_run_id,
-            "end_exclusive": end,
-            "overlap_days": overlap_days,
-            "source_fingerprint": fingerprint,
-        }
-
-    ok, skipped, failed = [], [], []
+    ok, skipped, failed, planned = [], [], [], []
+    run_configs = {}
     started = time.monotonic()
     total = len(selection)
     print(
@@ -320,60 +337,81 @@ def ingest(
         "provider: Yahoo date-window ONLY; no period=max",
         flush=True,
     )
-    _audit(s3, bucket, run_id, "started", details={"selected": total, "parent_run_id": parent_run_id})
+    if execute:
+        _audit(s3, bucket, run_id, "started", details={"selected": total, "parent_run_id": parent_run_id})
     for position, record in enumerate(selection, 1):
         try:
             existing = _incremental_commit(s3, bucket, run_id, record)
             if existing is not None:
                 skipped.append(record["asset_id"])
-                _audit(s3, bucket, run_id, "already_committed", record=record)
+                if execute:
+                    _audit(s3, bucket, run_id, "already_committed", record=record)
             else:
-                base, base_run = _find_parent(s3, bucket, parent_run_id, record)
+                base, base_run = _find_parent(
+                    s3,
+                    bucket,
+                    parent_run_id,
+                    record,
+                    fallback_parent_run_ids=fallback_parent_run_ids,
+                    run_configs=run_configs,
+                )
                 start, last_session = _window(
                     base,
                     end=end,
                     overlap_days=overlap_days,
                     max_staleness_days=max_staleness_days,
                 )
-                manifest = _acquire(
-                    s3,
-                    bucket,
-                    record,
-                    run_id=run_id,
-                    start=start,
-                    end=end,
-                    baseline_session=last_session,
-                    baseline_run_id=base_run,
-                    retry_count=retry_count,
-                    retry_delay=2.0,
-                    ticker_factory=ticker_factory,
-                    sleep=sleep,
-                )
-                ok.append(
-                    {
-                        "asset_id": record["asset_id"],
-                        "start_inclusive": start,
-                        "baseline_session": last_session,
-                        **manifest["validation"],
-                    }
-                )
-                _audit(
-                    s3,
-                    bucket,
-                    run_id,
-                    "success",
-                    record=record,
-                    details={
-                        "start": start,
-                        "baseline_session": last_session,
-                        "baseline_run_id": base_run,
-                        "data_key": manifest["data"]["key"],
-                        "rows": manifest["validation"]["rows"],
-                        "new_rows": manifest["validation"]["new_rows_since_baseline"],
-                    },
-                )
+                if execute:
+                    manifest = _acquire(
+                        s3,
+                        bucket,
+                        record,
+                        run_id=run_id,
+                        start=start,
+                        end=end,
+                        baseline_session=last_session,
+                        baseline_run_id=base_run,
+                        retry_count=retry_count,
+                        retry_delay=2.0,
+                        ticker_factory=ticker_factory,
+                        sleep=sleep,
+                    )
+                    ok.append(
+                        {
+                            "asset_id": record["asset_id"],
+                            "start_inclusive": start,
+                            "baseline_session": last_session,
+                            **manifest["validation"],
+                        }
+                    )
+                    _audit(
+                        s3,
+                        bucket,
+                        run_id,
+                        "success",
+                        record=record,
+                        details={
+                            "start": start,
+                            "baseline_session": last_session,
+                            "baseline_run_id": base_run,
+                            "data_key": manifest["data"]["key"],
+                            "rows": manifest["validation"]["rows"],
+                            "new_rows": manifest["validation"]["new_rows_since_baseline"],
+                        },
+                    )
+                else:
+                    planned.append(
+                        {
+                            "asset_id": record["asset_id"],
+                            "provider_symbol": record["yahoo_ticker"],
+                            "baseline_run_id": base_run,
+                            "baseline_session": last_session,
+                            "start_inclusive": start,
+                        }
+                    )
         except (KeyboardInterrupt, SystemExit):
-            _audit(s3, bucket, run_id, "interrupted", record=record)
+            if execute:
+                _audit(s3, bucket, run_id, "interrupted", record=record)
             raise
         except Exception as exc:
             item = {
@@ -383,18 +421,33 @@ def ingest(
             }
             failed.append(item)
             print(f"[incremental][failed] {position}/{total}: {item}", flush=True)
-            _audit(s3, bucket, run_id, "failed", record=record, details=item)
+            if execute:
+                _audit(s3, bucket, run_id, "failed", record=record, details=item)
         _print_progress(
             done=position,
             total=total,
-            ok=len(ok),
+            ok=len(ok) if execute else len(planned),
             resumed=len(skipped),
             failed=len(failed),
             started_monotonic=started,
             progress_every=progress_every,
         )
-        if pause_seconds:
+        if execute and pause_seconds:
             sleep(pause_seconds)
+    if not execute:
+        return {
+            "state": "dry_run",
+            "selected": total,
+            "writes": 0,
+            "parent_run_id": parent_run_id,
+            "end_exclusive": end,
+            "overlap_days": overlap_days,
+            "source_fingerprint": fingerprint,
+            "already_committed": len(skipped),
+            "failed": len(failed),
+            "failure_details": failed,
+            "planned": planned,
+        }
     result = {
         "schema": "alpha_edge_bronze_incremental_report_v1",
         "run_id": run_id,
@@ -458,6 +511,12 @@ def main() -> None:
         command.add_argument("--run-id", required=True)
         if name == "ingest":
             command.add_argument("--parent-run-id", required=True, help="Previous verified Bronze run ID")
+            command.add_argument(
+                "--fallback-parent-run-id",
+                action="append",
+                default=[],
+                help="Additional pinned Bronze parent when an earlier run has no asset commit (repeatable)",
+            )
             command.add_argument("--end", required=True, help="Exclusive YYYY-MM-DD")
             command.add_argument("--overlap-days", type=int, default=10)
             command.add_argument("--max-staleness-days", type=int, default=60)
@@ -481,6 +540,7 @@ def main() -> None:
             run_id=args.run_id,
             parent_run_id=args.parent_run_id,
             end=args.end,
+            fallback_parent_run_ids=tuple(args.fallback_parent_run_id),
             overlap_days=args.overlap_days,
             max_staleness_days=args.max_staleness_days,
             only=[s.strip() for s in args.only.split(",") if s.strip()] or None,
@@ -489,7 +549,7 @@ def main() -> None:
             pause_seconds=args.pause_seconds,
             progress_every=args.progress_every,
         )
-    print(json.dumps({k: v for k, v in result.items() if k not in {"successes", "failure_details"}}, indent=2))
+    print(json.dumps({k: v for k, v in result.items() if k != "successes"}, indent=2))
     if result.get("failed") or result.get("state") == "incomplete":
         raise SystemExit(2)
 

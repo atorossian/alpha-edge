@@ -75,8 +75,11 @@ def extreme_endpoints(source, release, dates):
     if (positions <= 0).any():
         raise ValueError("Flagged return has no identifiable predecessor")
     endpoints = expected[sorted(set(positions) | set(positions - 1))]
-    if not release.loc[endpoints].all():
-        raise ValueError("Flagged return touches an observation outside proposed recovery")
+    already_quarantined = source.historical_quarantine.eq(True)
+    protected = endpoints[~(release | already_quarantined).loc[endpoints].to_numpy()]
+    if len(protected):
+        days = source.loc[protected, "session_date"].astype(str).tolist()
+        raise ValueError(f"Flagged return touches an observation outside original quarantine: {days}")
     return endpoints
 
 

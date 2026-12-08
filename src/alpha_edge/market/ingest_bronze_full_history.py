@@ -21,7 +21,9 @@ import logging
 import re
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timezone
+from threading import Lock
 from typing import Any, Callable
 
 import boto3
@@ -326,6 +328,8 @@ def _completed(s3: Any, bucket: str, *, run_id: str, record: dict, verify_hash: 
         or manifest.get("production_eligible") is not False
     ):
         raise BronzeIngestError("Reference receipt does not match pinned run")
+    if _provider(record) == "eodhd" and manifest.get("start_inclusive") != record.get("start_inclusive"):
+        raise BronzeIngestError("EODHD receipt does not match pinned start date")
     data_ref = manifest.get("data", {})
     data_key = data_ref.get("key", "")
     extension = (
@@ -378,6 +382,7 @@ def _acquire_one(
     sleep: Callable[[float], None],
     eodhd_token: str | None = None,
     banxico_token: str | None = None,
+    pace: Callable[[], None] | None = None,
 ) -> dict:
     asset_id, symbol = record["asset_id"], _symbol(record)
     if not symbol:
@@ -385,6 +390,8 @@ def _acquire_one(
     failure = None
     for attempt in range(1, retry_count + 2):
         try:
+            if pace is not None:
+                pace()
             if _provider(record) in NATIONAL_PROVIDERS:
                 payload, validation, provenance = acquire_national(
                     record, end, record.get("start_inclusive"), banxico_token
@@ -431,6 +438,8 @@ def _acquire_one(
                 "validation": validation,
                 "provenance": provenance,
             }
+            if _provider(record) == "eodhd" and record.get("start_inclusive"):
+                manifest.update(start_inclusive=record["start_inclusive"], period_requested="bounded")
             if _provider(record) in PROVIDERS:
                 manifest.update(
                     entity_type="economic_series",
@@ -554,6 +563,34 @@ def _print_progress(
     )
 
 
+def _bronze_workers(records, process, workers):
+    if workers == 1:
+        for record in records:
+            yield process(record)
+        return
+    executor = ThreadPoolExecutor(max_workers=workers)
+    try:
+        for future in as_completed([executor.submit(process, record) for record in records]):
+            yield future.result()
+    finally:
+        executor.shutdown(wait=True, cancel_futures=True)
+
+
+def _provider_pacer(delay, sleep):
+    lock = Lock()
+    next_start = 0.0
+
+    def pace():
+        nonlocal next_start
+        with lock:
+            remaining = next_start - time.monotonic()
+            if remaining > 0:
+                sleep(remaining)
+            next_start = time.monotonic() + delay
+
+    return pace
+
+
 def ingest(
     s3: Any,
     bucket: str,
@@ -568,10 +605,12 @@ def ingest(
     ticker_factory: Callable | None = None,
     sleep: Callable[[float], None] = time.sleep,
     pause_seconds: float = 0.5,
+    workers: int = 1,
     progress_every: int = 10,
     print_first_failures: int = 20,
     provider: str = "yahoo",
     mapping_version: str | None = None,
+    allow_unmapped_eodhd: bool = False,
     region: str = DEFAULT_REGION,
     category: str = "fx",
     start: str | None = None,
@@ -582,10 +621,14 @@ def ingest(
         raise BronzeIngestError("Exclusive end date must not exceed current UTC date")
     if retry_count < 0 or retry_count > 8 or retry_delay < 0 or pause_seconds < 0:
         raise BronzeIngestError("Invalid retry or pacing configuration")
+    if not 1 <= workers <= 16:
+        raise BronzeIngestError("workers must be between 1 and 16")
     if progress_every <= 0 or print_first_failures < 0:
         raise BronzeIngestError("Invalid progress reporting configuration")
-    if start is not None and (provider not in PROVIDERS or date.fromisoformat(start) >= date.fromisoformat(end)):
-        raise BronzeIngestError("Bounded start must precede end and is supported only for reference series")
+    if start is not None and (
+        provider not in (*PROVIDERS, "eodhd") or date.fromisoformat(start) >= date.fromisoformat(end)
+    ):
+        raise BronzeIngestError("Bounded start must precede end and is supported for EODHD and reference series")
     if provider in PROVIDERS:
         if mapping_version is not None:
             raise BronzeIngestError("EODHD mapping version is not applicable to reference series")
@@ -621,8 +664,17 @@ def ingest(
                 raise BronzeIngestError(f"Ambiguous asset selector {requested_name}; use asset_id")
         selected = sorted(matches, key=lambda a: a["asset_id"])
     root = _root(provider)
+    exclusions = [] if provider == "eodhd" and allow_unmapped_eodhd else None
     if provider == "eodhd":
-        selected = load_mapping(s3, bucket, selected, mapping_version)
+        if exclusions is None:
+            selected = load_mapping(s3, bucket, selected, mapping_version)
+        else:
+            selected = load_mapping(s3, bucket, selected, mapping_version, exclusions=exclusions)
+            if not selected:
+                raise BronzeIngestError("No compatible EODHD mappings for selected assets")
+        if start is not None:
+            for record in selected:
+                record["start_inclusive"] = start
     config = {
         "schema": "alpha_edge_full_history_run_v1",
         "run_id": run_id,
@@ -648,6 +700,11 @@ def ingest(
             "period": "max",
             "mapping_version": mapping_version,
         }
+    if provider == "eodhd" and start is not None:
+        config["start_inclusive"] = start
+        config["provider_parameters"]["period"] = "bounded"
+    if exclusions is not None:
+        config["provider_exclusions"] = exclusions
     if provider in PROVIDERS:
         config.update(
             schema="alpha_edge_economic_series_run_v1",
@@ -675,6 +732,8 @@ def ingest(
             "writes": 0,
             "end_exclusive": end,
         }
+        if exclusions is not None:
+            report["provider_exclusions"] = exclusions
         if provider in PROVIDERS:
             report.update(
                 start_inclusive=start,
@@ -730,7 +789,10 @@ def ingest(
         metadata={"selected": total, "universe_included_count": source["included"]},
         output_keys=[f"{root}/runs/{run_id}/run.json"],
     )
-    for done, record in enumerate(selected, start=1):
+    pace = _provider_pacer(pause_seconds, sleep) if workers > 1 else None
+
+    def process(item):
+        done, record = item
         aid = record["asset_id"]
         symbol = _symbol(record)
         try:
@@ -768,6 +830,7 @@ def ingest(
                     sleep=sleep,
                     eodhd_token=eodhd_token,
                     banxico_token=banxico_token,
+                    pace=pace,
                 )
                 completed.append(result)
                 manifest = _completed(s3, bucket, run_id=run_id, record=record, verify_hash=False)
@@ -832,6 +895,8 @@ def ingest(
                     f"error={failure['error'][:320]}",
                     flush=True,
                 )
+
+    for done, _ in enumerate(_bronze_workers(enumerate(selected, 1), process, workers), 1):
         _print_progress(
             done=done,
             total=total,
@@ -841,8 +906,10 @@ def ingest(
             started_monotonic=started_monotonic,
             progress_every=progress_every,
         )
-        if pause_seconds:
+        if workers == 1 and pause_seconds:
             sleep(pause_seconds)
+    completed.sort(key=lambda item: item["asset_id"])
+    failures.sort(key=lambda item: item["asset_id"])
     result = {
         "schema": "alpha_edge_full_history_report_v1",
         "run_id": run_id,
@@ -858,6 +925,8 @@ def ingest(
         "failure_details": failures,
         "successes": completed,
     }
+    if exclusions is not None:
+        result["provider_exclusions"] = exclusions
     if provider in PROVIDERS:
         result.update(
             entity_type="economic_series",
@@ -957,6 +1026,9 @@ def verify(
         mapped = load_mapping(
             s3, bucket, [current[i] for i in wanted], config["provider_parameters"]["mapping_version"]
         )
+        if config.get("start_inclusive") is not None:
+            for record in mapped:
+                record["start_inclusive"] = config["start_inclusive"]
         current = {a["asset_id"]: a for a in mapped}
     stats = {"expected": len(wanted), "committed": 0, "missing": 0, "corrupt": 0}
     errors = []
@@ -997,11 +1069,12 @@ def main() -> None:
         p.add_argument("--only", default="", help="Comma-separated pilot selectors; omit for ALL included assets")
         if name == "ingest":
             p.add_argument("--category", choices=("fx",), default="fx")
-            p.add_argument("--start", help="Inclusive reference-series date for bounded ingestion")
+            p.add_argument("--start", help="Inclusive EODHD or reference-series date for bounded ingestion")
             p.add_argument("--mapping-version", help="SHA256 of EODHD mapping registry")
             p.add_argument("--end", required=True, help="Exclusive date YYYY-MM-DD, before today's partial candle")
             p.add_argument("--execute", action="store_true", help="Explicit S3 writes; otherwise only dry run")
             p.add_argument("--retries", type=int, default=2)
+            p.add_argument("--workers", type=int, default=1)
             p.add_argument("--pause-seconds", type=float, default=0.5)
             p.add_argument("--progress-every", type=int, default=10)
             p.add_argument("--print-first-failures", type=int, default=20)
@@ -1033,6 +1106,7 @@ def main() -> None:
             only=selectors,
             retry_count=args.retries,
             pause_seconds=args.pause_seconds,
+            workers=args.workers,
             progress_every=args.progress_every,
             print_first_failures=args.print_first_failures,
             provider=args.provider,

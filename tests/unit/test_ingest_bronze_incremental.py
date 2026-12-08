@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 from datetime import datetime, timezone
+from threading import Barrier
 
 import boto3
 import pandas as pd
@@ -588,3 +589,27 @@ def test_revision_evidence_holds_omissions_and_records_recovered_sessions():
     assert evidence["missing_overlap_sessions"] == ["2026-11-12"]
     assert evidence["revised_sessions"] == []
     assert evidence["requires_review"]
+
+
+def test_parallel_workers_commit_both_assets_and_resume_serially(prepared, monkeypatch):
+    s3, fingerprint, _ = prepared
+    _baseline(s3, fingerprint, monkeypatch)
+    barrier = Barrier(2, timeout=5)
+
+    def fetch(asset_id, symbol, *, batch_id, **_):
+        barrier.wait()
+        return _bars(asset_id, symbol, batch_id, ["2026-11-16", "2026-11-17"]), {}
+
+    monkeypatch.setattr(inc, "acquire_yahoo_bars", fetch)
+    options = dict(
+        fingerprint=fingerprint,
+        run_id=DAILY_RUN,
+        parent_run_id=BASE_RUN,
+        end="2026-11-18",
+        execute=True,
+        retry_count=0,
+        pause_seconds=0,
+    )
+    assert inc.ingest(s3, BUCKET, **options, workers=2)["succeeded"] == 2
+    assert inc.ingest(s3, BUCKET, **options, workers=1)["already_committed"] == 2
+    assert inc.verify(s3, BUCKET, fingerprint=fingerprint, run_id=DAILY_RUN)["state"] == "pass"

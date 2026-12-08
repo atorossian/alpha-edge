@@ -33,12 +33,14 @@ from alpha_edge.market.ingest_bronze_full_history import (
     SAFE_RUN,
     SHA_RE,
     BronzeIngestError,
+    _bronze_workers,
     _check_bars,
     _completed,
     _digest,
     _get_optional,
     _json_bytes,
     _print_progress,
+    _provider_pacer,
     _read,
     load_universe,
 )
@@ -326,10 +328,13 @@ def _acquire(
     ticker_factory: Callable | None,
     watermark: dict | None,
     revision_baseline: tuple[pd.DataFrame, list] | None,
+    pace: Callable[[], None] | None,
 ) -> dict:
     failure = None
     for attempt in range(retry_count + 1):
         try:
+            if pace is not None:
+                pace()
             bars, provenance = acquire_yahoo_bars(
                 record["asset_id"],
                 record["yahoo_ticker"],
@@ -419,6 +424,7 @@ def ingest(
     execute: bool = False,
     retry_count: int = 2,
     pause_seconds: float = 0.5,
+    workers: int = 1,
     progress_every: int = 10,
     ticker_factory: Callable | None = None,
     sleep: Callable[[float], None] = time.sleep,
@@ -434,6 +440,8 @@ def ingest(
         raise BronzeIngestError("Exclusive end date exceeds today's UTC date")
     if overlap_days < 1 or overlap_days > 30 or max_staleness_days < overlap_days or max_staleness_days > 365:
         raise BronzeIngestError("Invalid bounded lookback/staleness configuration")
+    if not 1 <= workers <= 16:
+        raise BronzeIngestError("workers must be between 1 and 16")
     if retry_count < 0 or retry_count > 8 or pause_seconds < 0 or progress_every < 1:
         raise BronzeIngestError("Invalid retries, pacing or progress settings")
     all_assets, source = load_universe(s3, bucket, fingerprint)
@@ -511,7 +519,10 @@ def ingest(
     )
     if execute:
         _audit(s3, bucket, run_id, "started", details={"selected": total, "parent_run_id": parent_run_id})
-    for position, record in enumerate(selection, 1):
+    pace = _provider_pacer(pause_seconds, sleep) if workers > 1 else None
+
+    def process(item):
+        position, record = item
         try:
             existing = _incremental_commit(s3, bucket, run_id, record)
             if existing is not None:
@@ -564,6 +575,7 @@ def ingest(
                         sleep=sleep,
                         watermark=watermark,
                         revision_baseline=revision_baseline,
+                        pace=pace,
                     )
                     ok.append(
                         {
@@ -615,6 +627,8 @@ def ingest(
             print(f"[incremental][failed] {position}/{total}: {item}", flush=True)
             if execute:
                 _audit(s3, bucket, run_id, "failed", record=record, details=item)
+
+    for position, _ in enumerate(_bronze_workers(enumerate(selection, 1), process, workers), 1):
         _print_progress(
             done=position,
             total=total,
@@ -624,8 +638,10 @@ def ingest(
             started_monotonic=started,
             progress_every=progress_every,
         )
-        if execute and pause_seconds:
+        if workers == 1 and execute and pause_seconds:
             sleep(pause_seconds)
+    for items in (ok, failed, planned):
+        items.sort(key=lambda item: item["asset_id"])
     if not execute:
         return {
             "state": "dry_run",
@@ -745,6 +761,7 @@ def main() -> None:
             command.add_argument("--only", default="", help="Comma-separated included asset selectors")
             command.add_argument("--execute", action="store_true", help="Allow immutable S3 writes")
             command.add_argument("--retries", type=int, default=2)
+            command.add_argument("--workers", type=int, default=1)
             command.add_argument("--pause-seconds", type=float, default=0.5)
             command.add_argument("--progress-every", type=int, default=10)
             command.add_argument("--verbose-yahoo", action="store_true")
@@ -771,6 +788,7 @@ def main() -> None:
             execute=args.execute,
             retry_count=args.retries,
             pause_seconds=args.pause_seconds,
+            workers=args.workers,
             progress_every=args.progress_every,
         )
     print(json.dumps({k: v for k, v in result.items() if k != "successes"}, indent=2))

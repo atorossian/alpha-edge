@@ -591,7 +591,8 @@ def test_provider_revision_preserves_original_bronze_version(s3_with_snapshot):
         assert bars["adj_close"].tolist() == expected_adjusted
 
 
-def test_eodhd_shared_ingest_resume_verify(s3_with_snapshot, monkeypatch):
+@pytest.mark.parametrize("start", [None, "2026-11-09"])
+def test_eodhd_shared_ingest_resume_verify(s3_with_snapshot, monkeypatch, start):
     from alpha_edge.market import eodhd_source_v3 as eodhd
 
     s3, fingerprint = s3_with_snapshot
@@ -610,6 +611,7 @@ def test_eodhd_shared_ingest_resume_verify(s3_with_snapshot, monkeypatch):
 
     def opener(request, timeout):
         endpoint = request.full_url.split("/api/")[1].split("/")[0]
+        assert ("from=2026-11-09" in request.full_url) == (start is not None)
         calls.append(endpoint)
         rows = {
             "eod": [
@@ -635,6 +637,7 @@ def test_eodhd_shared_ingest_resume_verify(s3_with_snapshot, monkeypatch):
         fingerprint=fingerprint,
         run_id="eodhd-test",
         end="2026-11-14",
+        start=start,
         only=["SPY"],
         provider="eodhd",
         mapping_version=version,
@@ -651,6 +654,7 @@ def test_eodhd_shared_ingest_resume_verify(s3_with_snapshot, monkeypatch):
         bronze._read(s3, BUCKET, bronze._target_prefix("eodhd-test", "EQH001", "eodhd") + "/manifest.json")
     )
     blob = bronze._read(s3, BUCKET, manifest["data"]["key"])
+    assert manifest.get("start_inclusive") == start
     assert b"test-token" not in blob
     assert json.loads(blob)["responses"]["splits"]["raw_json"] == '[{"date": "2026-11-10", "split": "2/1"}]'
 

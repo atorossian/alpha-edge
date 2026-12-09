@@ -279,19 +279,21 @@ def prepare_session_candidate(
         # existing v2 calendar audit, which expects valid unique sessions.
         if not invalid_date.any() and not dup.any():
             try:
+                # The calendar belongs to the validated asset, including across a ticker change.
+                audit_rows = out[["asset_id", "provider_symbol", "session_date"]].assign(provider_symbol=symbol)
                 if calendar_history:
                     dates = out["exchange_session_date"]
                     schedule = effective_schedule(calendar_history, dates.min(), dates.max(), txse_policy or {})
                     flags, gaps = _special_session_audit(
-                        out[["asset_id", "provider_symbol", "session_date"]], calendar_id, schedule.index
+                        audit_rows, calendar_id, schedule.index
                     )
                 elif calendar_id in {"CRYPTO_24_7", "YAHOO_FX_WEEKDAYS"}:
                     flags, gaps = _special_session_audit(
-                        out[["asset_id", "provider_symbol", "session_date"]], calendar_id
+                        audit_rows, calendar_id
                     )
                 else:
                     flags, gaps = audit_asset_sessions(
-                        out[["asset_id", "provider_symbol", "session_date"]],
+                        audit_rows,
                         calendars={symbol: calendar_id},
                     )
             except Exception as exc:

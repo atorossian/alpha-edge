@@ -193,6 +193,20 @@ def run(s3, bucket, *, end=None, region=provider_job.DEFAULT_REGION, workers=4, 
         kwargs = dict(bucket=bucket, end=end, run_id=run_id, workers=workers, execute=write, **identity, **inputs)
         if source == "yahoo":
             kwargs["fallback_parent_run_ids"] = tuple(inputs["fallback_parent_run_ids"])
+            recovery_key = f"{DAILY_ROOT}/runs/{run_id}/yahoo_recovery.json"
+            recovery = read_object(s3, bucket, recovery_key, optional=True)
+            if recovery is not None:
+                payload, metadata = recovery
+                document = json.loads(payload)
+                if (
+                    metadata.get("sha256") != digest(payload)
+                    or document.get("schema") != "alpha_edge_yahoo_baseline_recovery_v1"
+                    or document.get("run_id") != run_id
+                    or document.get("source_fingerprint") != identity["fingerprint"]
+                    or document.get("plan_sha256") != digest(provider_job._json_bytes(plan))
+                ):
+                    raise LakehouseError("Yahoo baseline recovery differs from the pinned daily plan")
+                kwargs["recovery_parents"] = document["parents"]
             report = yahoo_job.ingest(s3, **kwargs, detect_revisions=True)
         else:
             report = provider_job.ingest(

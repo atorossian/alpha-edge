@@ -466,6 +466,7 @@ def ingest(
     fallback_parent_run_ids: tuple[str, ...] = (),
     watermark_registry_sha256: str | None = None,
     detect_revisions: bool = False,
+    recovery_parents: dict | None = None,
     overlap_days: int = 10,
     max_staleness_days: int = 60,
     only: list[str] | None = None,
@@ -579,15 +580,24 @@ def ingest(
                 if execute:
                     _audit(s3, bucket, run_id, "already_committed", record=record)
             else:
-                base, base_run = _find_parent(
-                    s3,
-                    bucket,
-                    parent_run_id,
-                    record,
-                    fallback_parent_run_ids=fallback_parent_run_ids,
-                    run_configs=run_configs,
-                    watermark_policy=watermark_policy,
-                )
+                recovery = (recovery_parents or {}).get(record["asset_id"])
+                if recovery is not None:
+                    base_run = recovery["run_id"]
+                    if base_run == run_id or not SAFE_RUN.fullmatch(base_run):
+                        raise BronzeIngestError("Invalid recovery parent run ID")
+                    base = _completed(s3, bucket, run_id=base_run, record=record, verify_hash=True)
+                    if base is None or base["data"]["sha256"] != recovery["data_sha256"]:
+                        raise BronzeIngestError("Recovery baseline differs from its pinned source")
+                else:
+                    base, base_run = _find_parent(
+                        s3,
+                        bucket,
+                        parent_run_id,
+                        record,
+                        fallback_parent_run_ids=fallback_parent_run_ids,
+                        run_configs=run_configs,
+                        watermark_policy=watermark_policy,
+                    )
                 transition = for_record(record)
                 crossing = transition is not None and base.get("provider_symbol") == transition.predecessor
                 if crossing and watermark_policy is None:

@@ -22,7 +22,10 @@ from alpha_edge.market.prepare_daily_silver_v3 import SCOPE
 from alpha_edge.market.yahoo_ticker_transitions import for_record
 
 
-def append_unchanged(prior, prior_calendar, bars, calendar, findings):
+RETAINED_HISTORY_FIELDS = ("adj_close", "volume")
+
+
+def append_unchanged(prior, prior_calendar, bars, calendar, findings, *, retained_history_changes=None):
     """Carry forward accepted rows; stop if older evidence or the action basis changed."""
     prior = prior.set_index("session_date").sort_index()
     bars = bars.set_index("session_date").sort_index()
@@ -43,9 +46,19 @@ def append_unchanged(prior, prior_calendar, bars, calendar, findings):
         relabeled = (comparison.index >= transition.effective) & comparison.provider_symbol.eq(transition.predecessor)
         comparison.loc[relabeled, "provider_symbol"] = transition.successor
     try:
-        pd.testing.assert_frame_equal(comparison, prefix[fields], check_dtype=False, check_exact=True)
+        strict_fields = [field for field in fields if field not in RETAINED_HISTORY_FIELDS]
+        pd.testing.assert_frame_equal(
+            comparison[strict_fields], prefix[strict_fields], check_dtype=False, check_exact=True
+        )
     except AssertionError as exc:
         raise LakehouseError("Historical Bronze evidence changed and requires an updated adjustment approval") from exc
+
+    if retained_history_changes is not None:
+        for field in RETAINED_HISTORY_FIELDS:
+            old, new = comparison[field], prefix[field]
+            unchanged = old.eq(new).fillna(False) | (old.isna() & new.isna())
+            if not unchanged.all():
+                retained_history_changes[field] = unchanged.index[~unchanged].tolist()
 
     suffix = bars.loc[bars.index > boundary].copy()
     existing_calendar = prior_calendar.loc[prior_calendar.index <= boundary]
@@ -140,6 +153,7 @@ def build(s3, bucket, sessions_ref, audit_ref, workers):
         if aid not in prior_assets:
             return None, {"asset_id": aid, "reason": "Missing audited adjusted history"}
         base, current = prior_assets[aid], asset["outputs"]
+        retained_history_changes = {}
         try:
             frame, cal = append_unchanged(
                 verified_frame(s3, bucket, base["output"]),
@@ -147,6 +161,7 @@ def build(s3, bucket, sessions_ref, audit_ref, workers):
                 verified_frame(s3, bucket, current["bars"]),
                 verified_frame(s3, bucket, current["calendar"]),
                 verified_frame(s3, bucket, current["findings"]),
+                retained_history_changes=retained_history_changes,
             )
         except LakehouseError as exc:
             return None, {"asset_id": aid, "reason": str(exc)}
@@ -157,6 +172,12 @@ def build(s3, bucket, sessions_ref, audit_ref, workers):
             "calendar": save(f"{key}/calendar", cal),
             "candidate_rows": len(frame),
         }
+        if retained_history_changes:
+            result["retained_audited_history"] = {
+                "baseline": base["output"],
+                "revised_bars": current["bars"],
+                "fields": retained_history_changes,
+            }
         put_json(s3, bucket, f"{key}/manifest.json", result)
         return result, None
 
@@ -179,6 +200,7 @@ def build(s3, bucket, sessions_ref, audit_ref, workers):
             "state": "review_required",
             "prepared": len(adjusted),
             "held": len(reviews),
+            "retained_audited_history_assets": sum("retained_audited_history" in row for row in adjusted),
             "receipt": ref,
             "first_reviews": reviews[:10],
         }

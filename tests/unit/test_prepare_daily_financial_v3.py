@@ -93,3 +93,24 @@ def test_raiz_quote_basis_transition_breaks_only_boundary_return(append_case):
     assert out.candidate_residual_boundary_review.tolist() == [False, True, False]
     assert pd.isna(out.candidate_total_return.iloc[1])
     assert out.candidate_total_return.iloc[2] == pytest.approx(1.2 / 1.1 - 1)
+
+
+def test_append_retains_audited_adjusted_close_and_volume(append_case):
+    bars = append_case[2]
+    bars.loc[1, ["adj_close", "volume"]] = [0.75, 1200]
+    bars.loc[2, "volume"] = 900
+    changes = {}
+    out, _ = adjusted.append_unchanged(*append_case, retained_history_changes=changes)
+    assert changes == {"adj_close": ["2026-12-02"], "volume": ["2026-12-02"]}
+    assert out.adj_close.tolist() == [1, 1.1, 1.2]
+    assert out.candidate_volume.tolist() == [1, 1, 900]
+    assert out.candidate_total_return.iloc[1] == 0.12
+    assert bars.loc[1, "volume"] == 1200
+
+
+def test_volume_revision_does_not_override_action_review(append_case):
+    bars = append_case[2]
+    bars.loc[1, "volume"] = 1200
+    bars.loc[2, "dividends"] = 0.5
+    with pytest.raises(LakehouseError, match="New corporate action"):
+        adjusted.append_unchanged(*append_case)

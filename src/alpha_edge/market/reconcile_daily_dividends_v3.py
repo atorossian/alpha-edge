@@ -41,13 +41,15 @@ def reconcile(s3, bucket, asset_id, action_rows):
         raise LakehouseError("EODHD dividend evidence identity mismatch")
     raw = verified_bytes(s3, bucket, source)
     bundle = json.loads(raw)
+    provenance = manifest["provenance"]
     try:
         verify_bundle(
             raw,
             {
                 "asset_id": asset_id,
                 "provider_symbol": manifest["provider_symbol"],
-                "mapping_version": bundle["mapping_version"],
+                "mapping_version": provenance["mapping_version"],
+                "api_base": provenance["api_base"],
                 "start_inclusive": manifest["start_inclusive"],
             },
             END,

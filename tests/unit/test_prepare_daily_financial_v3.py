@@ -124,8 +124,11 @@ def test_reconciled_dividend_updates_appended_total_return(append_case):
     def reconcile(rows):
         day = "2026-12-03"
         verify_dividend(
-            day, rows.loc[day, "currency_original"], rows.loc[day, "dividends"],
-            [{"date": day, "currency": "USD", "unadjustedValue": 0.05}], [],
+            day,
+            rows.loc[day, "currency_original"],
+            rows.loc[day, "dividends"],
+            [{"date": day, "currency": "USD", "unadjustedValue": 0.05}],
+            [],
         )
 
     out, _ = adjusted.append_unchanged(*append_case, reconcile_cash=reconcile)
@@ -136,14 +139,74 @@ def test_reconciled_dividend_updates_appended_total_return(append_case):
 
 @pytest.mark.parametrize(
     ("currency", "reference_date", "reference_amount", "splits"),
-    [("EUR", "2026-12-03", 0.05, []), ("USD", "2026-12-02", 0.05, []),
-     ("USD", "2026-12-03", 0.051, []), ("USD", "2026-12-03", 0.05, [{"date": "2026-12-03"}])],
+    [
+        ("EUR", "2026-12-03", 0.05, []),
+        ("USD", "2026-12-02", 0.05, []),
+        ("USD", "2026-12-03", 0.051, []),
+        ("USD", "2026-12-03", 0.05, [{"date": "2026-12-03"}]),
+    ],
 )
 def test_dividend_with_conflicting_evidence_remains_held(currency, reference_date, reference_amount, splits):
     from alpha_edge.market.reconcile_daily_dividends_v3 import verify_dividend
 
     with pytest.raises(LakehouseError):
         verify_dividend(
-            "2026-12-03", "USD", 0.05,
-            [{"date": reference_date, "currency": currency, "unadjustedValue": reference_amount}], splits,
+            "2026-12-03",
+            "USD",
+            0.05,
+            [{"date": reference_date, "currency": currency, "unadjustedValue": reference_amount}],
+            splits,
         )
+
+
+def test_reconcile_accepts_pinned_milan_endpoint(monkeypatch):
+    import json
+
+    from alpha_edge.market import reconcile_daily_dividends_v3 as dividends
+
+    aid = "test-milan"
+    day = "2026-11-23"
+    source = {
+        "key": (
+            f"{dividends.ROOT}/bronze/eodhd_full_history/v1/runs/{dividends.EODHD_RUN}"
+            f"/assets/{dividends.digest(aid.encode())}/objects/dividends.json"
+        )
+    }
+    api_base = "https://cboe.eodhd.com/api"
+    records = {
+        "eod": [{"date": day, "open": 5, "high": 6, "low": 4, "close": 5, "adjusted_close": 5, "volume": 8}],
+        "div": [{"date": day, "currency": "EUR", "value": 0.1, "unadjustedValue": 0.1}],
+        "splits": [],
+    }
+    responses = {}
+    for endpoint, rows in records.items():
+        raw = json.dumps(rows)
+        responses[endpoint] = {"raw_json": raw, "sha256": dividends.digest(raw.encode())}
+    manifest = {
+        "asset_id": aid,
+        "provider_symbol": "TEST.MI",
+        "status": "committed",
+        "run_id": dividends.EODHD_RUN,
+        "schema": "alpha_edge_eodhd_asset_v1",
+        "start_inclusive": day,
+        "end_exclusive": dividends.END,
+        "data": source,
+        "provenance": {"api_base": api_base, "mapping_version": "test-version"},
+    }
+    bundle = {
+        "schema": "alpha_edge_eodhd_raw_bundle_v1",
+        "asset_id": aid,
+        "provider_symbol": "TEST.MI",
+        "start_inclusive": day,
+        "end_exclusive": dividends.END,
+        "api_base": api_base,
+        "mapping_version": "test-version",
+        "responses": responses,
+    }
+    monkeypatch.setattr(dividends, "read_json", lambda *_: manifest)
+    monkeypatch.setattr(dividends, "verified_bytes", lambda *_: json.dumps(bundle).encode())
+    actions = pd.DataFrame({"dividends": [0.1], "currency_original": ["EUR"]}, index=[day])
+    assert dividends.reconcile(None, "bucket", aid, actions)["events"][0]["cash"] == 0.1
+    manifest["provenance"]["api_base"] = "https://eodhd.com/api"
+    with pytest.raises(LakehouseError, match="failed bundle verification"):
+        dividends.reconcile(None, "bucket", aid, actions)

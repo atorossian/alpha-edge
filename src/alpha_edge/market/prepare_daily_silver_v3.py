@@ -5,11 +5,10 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pandas as pd
 
-from alpha_edge.market import ingest_bronze_incremental as bronze
+from alpha_edge.market import bronze_daily_recovery, ingest_bronze_incremental as bronze
 from alpha_edge.market.build_silver_sessions_v3 import prepare_session_candidate
 from alpha_edge.market.effective_exchange_calendars import TXSE_POLICY, transfer_history
 from alpha_edge.market.lakehouse_v3.registry_v3 import read_registry
-from alpha_edge.market.yahoo_ticker_transitions import for_record
 from alpha_edge.market.lakehouse_v3.storage import (
     ROOT,
     LakehouseError,
@@ -20,6 +19,7 @@ from alpha_edge.market.lakehouse_v3.storage import (
     read_object,
     verified_frame,
 )
+from alpha_edge.market.yahoo_ticker_transitions import for_record
 
 SCOPE = f"{ROOT}/silver/daily/v1"
 
@@ -98,8 +98,15 @@ def run(s3, bucket, daily, replay_ref, replay, workers):
         receipt = bronze._incremental_commit(s3, bucket, daily["run_id"], asset)
         if receipt is None or (aid in changed and receipt["data"] != changed[aid]):
             raise LakehouseError(f"Missing or incompatible Bronze commit for {aid}")
+        cutoff = daily["end_exclusive"]
+        date_only_sha = None
+        if receipt.get("recovery_evidence"):
+            receipt = bronze._incremental_commit(s3, bucket, daily["run_id"], asset, verify_hash=True)
+            proof, _ = bronze_daily_recovery.load(s3, bucket, asset, cutoff, receipt["recovery_evidence"])
+            cutoff = proof.get("suspended_before_open", cutoff)
+            date_only_sha = proof["source"]["sha256"]
         bars, lineage = assemble_history(s3, bucket, asset, receipt)
-        if bars.session_date.astype(str).ge(daily["end_exclusive"]).any():
+        if bars.session_date.astype(str).ge(cutoff).any():
             raise LakehouseError(f"Bronze history exceeds the exclusive cutoff for {aid}")
         calendar_id = {"24/7": "CRYPTO_24_7", "FOREX": "YAHOO_FX_WEEKDAYS"}.get(
             mapping["calendar_id"], mapping["calendar_id"]
@@ -110,7 +117,8 @@ def run(s3, bucket, daily, replay_ref, replay, workers):
             asset_id=aid,
             symbol=asset["yahoo_ticker"],
             calendar_id=calendar_id,
-            end_exclusive=daily["end_exclusive"],
+            end_exclusive=cutoff,
+            verified_date_only_sha256=date_only_sha,
             ticker_transition=for_record(asset),
             calendar_history=history,
             txse_policy=TXSE_POLICY,

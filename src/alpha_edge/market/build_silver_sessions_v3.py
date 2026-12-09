@@ -140,6 +140,7 @@ def prepare_session_candidate(
     calendar_history: list[dict] | None = None,
     txse_policy: dict | None = None,
     ticker_transition=None,
+    verified_date_only_sha256=None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
     """Preserve every source observation and emit explicit findings.
 
@@ -199,7 +200,12 @@ def prepare_session_candidate(
     original = out["session_date"].astype(str)
     dup = original.duplicated(keep=False) & out["exchange_session_date"].notna()
     invalid_date = out["exchange_session_date"].isna()
-    missing_timezone = out["source_timestamp_utc"].isna()
+    date_only = pd.Series(False, index=out.index)
+    if verified_date_only_sha256 is not None and "observation_source_sha256" in out:
+        date_only = out.provider.eq("eodhd") & out.observation_source_sha256.eq(verified_date_only_sha256)
+        date_only &= out["source_timestamp_utc"].isna()
+        out.loc[date_only, "timestamp_semantics"] = "verified_eodhd_daily_session_label"
+    missing_timezone = out["source_timestamp_utc"].isna() & ~date_only
 
     o = pd.to_numeric(out["open"], errors="coerce")
     h = pd.to_numeric(out["high"], errors="coerce")

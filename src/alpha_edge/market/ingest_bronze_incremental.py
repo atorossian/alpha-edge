@@ -17,14 +17,15 @@ import json
 import logging
 import time
 import uuid
+from collections.abc import Callable
 from datetime import date, datetime, timedelta, timezone
 from importlib.metadata import version
-from typing import Any, Callable
+from typing import Any
 
 import boto3
 import pandas as pd
 
-from alpha_edge.market.yahoo_ticker_transitions import for_record
+from alpha_edge.market import bronze_daily_recovery
 from alpha_edge.market.effective_exchange_calendars import TXSE_POLICY, effective_schedule, transfer_history
 from alpha_edge.market.ingest_bronze_full_history import (
     BRONZE_ROOT,
@@ -48,6 +49,7 @@ from alpha_edge.market.ingest_bronze_full_history import (
 from alpha_edge.market.ingest_bronze_yahoo_v2 import acquire_yahoo_bars
 from alpha_edge.market.lakehouse_v3.registry_v3 import read_registry
 from alpha_edge.market.lakehouse_v3.storage import ROOT, LakehouseError, parquet_bytes, put_immutable, verified_frame
+from alpha_edge.market.yahoo_ticker_transitions import for_record
 
 INCREMENTAL_ROOT = "market/lake_v3/bronze/incremental"
 SCHEMA_RUN = "alpha_edge_bronze_incremental_run_v1"
@@ -103,6 +105,35 @@ def _incremental_commit(
             raise BronzeIngestError("Ticker transition data precedes its effective session")
         if len(bars) != manifest["validation"]["rows"]:
             raise BronzeIngestError(f"Incremental Parquet row count mismatch: {key}")
+        if "recovery_evidence" in manifest:
+            recovery = manifest["recovery_evidence"]
+            if recovery["key"] != bronze_daily_recovery.recovery_key(run_id, record):
+                raise BronzeIngestError("Recovery receipt points to an unexpected evidence key")
+            proof, responses = bronze_daily_recovery.load(s3, bucket, record, manifest["end_exclusive"], recovery)
+            recovered = bars.loc[bars.provider.eq("eodhd")]
+            original = bars.loc[~bars.provider.eq("eodhd")]
+            terminal = proof.get("last_trading_session")
+            sessions = manifest["watermark"]["expected_sessions"] if terminal else proof["sessions"]
+            if terminal and (
+                manifest["watermark"]["last_complete_session"] != terminal
+                or original.session_date.astype(str).tolist() != [manifest["baseline_session"]]
+            ):
+                raise BronzeIngestError("Terminal recovery receipt does not match the verified session")
+            rebuilt = bronze_daily_recovery.append_eodhd(original, record, proof, responses, sessions, run_id)
+            columns = [
+                "session_date",
+                "provider",
+                "observation_provider_symbol",
+                "observation_source_sha256",
+                *REVISION_FIELDS,
+            ]
+            if not recovered.empty:
+                try:
+                    pd.testing.assert_frame_equal(rebuilt[columns], bars[columns], check_dtype=False, check_exact=True)
+                except AssertionError as exc:
+                    raise BronzeIngestError("Recovered bars differ from verified EODHD evidence") from exc
+            elif len(rebuilt) != len(bars):
+                raise BronzeIngestError("Expected recovered bars are absent from the receipt")
         if "watermark" in manifest:
             _check_watermark(
                 bars,
@@ -375,22 +406,33 @@ def _acquire(
     revision_baseline: tuple[pd.DataFrame, list] | None,
     pace: Callable[[], None] | None,
     ticker_transition=None,
+    recovery_ref=None,
+    recovery=None,
+    terminal_anchor=None,
 ) -> dict:
     failure = None
     for attempt in range(retry_count + 1):
         try:
-            if pace is not None:
-                pace()
-            bars, provenance = acquire_yahoo_bars(
-                record["asset_id"],
-                record["yahoo_ticker"],
-                start=start,
-                end=end,
-                batch_id=run_id,
-                currency_hint=record["currency_hint"],
-                full_history=False,
-                ticker_factory=ticker_factory,
-            )
+            if terminal_anchor is not None:
+                bars = terminal_anchor
+                provenance = {"provider": "verified_yahoo_baseline_and_eodhd"}
+            else:
+                if pace is not None:
+                    pace()
+                bars, provenance = acquire_yahoo_bars(
+                    record["asset_id"],
+                    record["yahoo_ticker"],
+                    start=start,
+                    end=end,
+                    batch_id=run_id,
+                    currency_hint=record["currency_hint"],
+                    full_history=False,
+                    ticker_factory=ticker_factory,
+                )
+            if recovery is not None:
+                proof, responses = recovery
+                recovery_sessions = watermark["expected_sessions"] if terminal_anchor is not None else proof["sessions"]
+                bars = bronze_daily_recovery.append_eodhd(bars, record, proof, responses, recovery_sessions, run_id)
             validation = _check_bars(bars, record)
             sessions = bars["session_date"].astype(str)
             try:
@@ -437,6 +479,8 @@ def _acquire(
                 "validation": validation,
                 "provenance": provenance,
             }
+            if recovery_ref is not None:
+                manifest["recovery_evidence"] = recovery_ref
             if ticker_transition is not None:
                 manifest["ticker_transition"] = transition_proof(ticker_transition)
             if watermark is not None:
@@ -621,6 +665,34 @@ def ingest(
                     ):
                         raise BronzeIngestError("No compatible configured calendar for the selected asset")
                     watermark = _session_watermark(mapping, last_session, end)
+                recovery_ref = recovery = terminal_anchor = None
+                recovery_key = bronze_daily_recovery.recovery_key(run_id, record)
+                if recovery_key is not None:
+                    recovery_bytes = _read(s3, bucket, recovery_key)
+                    recovery_ref = {"key": recovery_key, "sha256": _digest(recovery_bytes)}
+                    recovery = bronze_daily_recovery.load(s3, bucket, record, end, recovery_ref)
+                    proof, responses = recovery
+                    terminal = proof.get("last_trading_session")
+                    if watermark is None:
+                        raise BronzeIngestError("Recovery requires a verified session calendar")
+                    if terminal is not None:
+                        if not last_session < terminal < end:
+                            raise BronzeIngestError("Terminal session falls outside recovery window")
+                        watermark = _session_watermark(mapping, last_session, proof["suspended_before_open"])
+                        if watermark["last_complete_session"] != terminal:
+                            raise BronzeIngestError("Terminal suspension does not match the final calendar session")
+                        start = last_session
+                        frame = verified_frame(s3, bucket, base["data"])
+                        terminal_anchor = frame.loc[frame.session_date.astype(str).eq(last_session)]
+                        anchor_prices = [row["close"] for row in responses["eod"] if row["date"] == last_session]
+                        if (
+                            len(terminal_anchor) != 1
+                            or len(anchor_prices) != 1
+                            or abs(float(terminal_anchor.close.iloc[0]) - float(anchor_prices[0])) > 0.01
+                        ):
+                            raise BronzeIngestError("VAL cross-provider overlap close does not reconcile")
+                    elif not set(proof["sessions"]) <= set(watermark["expected_sessions"]):
+                        raise BronzeIngestError("Gap recovery sessions are outside the verified calendar")
                 if execute:
                     revision_baseline = (
                         _overlap_baseline(s3, bucket, record, base, start, last_session) if detect_revisions else None
@@ -642,6 +714,9 @@ def ingest(
                         revision_baseline=revision_baseline,
                         pace=pace,
                         ticker_transition=transition if crossing else None,
+                        recovery_ref=recovery_ref,
+                        recovery=recovery,
+                        terminal_anchor=terminal_anchor,
                     )
                     ok.append(
                         {

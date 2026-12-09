@@ -114,3 +114,36 @@ def test_volume_revision_does_not_override_action_review(append_case):
     bars.loc[2, "dividends"] = 0.5
     with pytest.raises(LakehouseError, match="New corporate action"):
         adjusted.append_unchanged(*append_case)
+
+
+def test_reconciled_dividend_updates_appended_total_return(append_case):
+    from alpha_edge.market.reconcile_daily_dividends_v3 import verify_dividend
+
+    append_case[2].loc[2, "dividends"] = 0.05
+
+    def reconcile(rows):
+        day = "2026-12-03"
+        verify_dividend(
+            day, rows.loc[day, "currency_original"], rows.loc[day, "dividends"],
+            [{"date": day, "currency": "USD", "unadjustedValue": 0.05}], [],
+        )
+
+    out, _ = adjusted.append_unchanged(*append_case, reconcile_cash=reconcile)
+    assert out.candidate_cash.tolist() == [0, 0.02, 0.05]
+    assert out.candidate_total_return.iloc[1] == 0.12
+    assert out.candidate_total_return.iloc[2] == pytest.approx((1.2 + 0.05) / 1.1 - 1)
+
+
+@pytest.mark.parametrize(
+    ("currency", "reference_date", "reference_amount", "splits"),
+    [("EUR", "2026-12-03", 0.05, []), ("USD", "2026-12-02", 0.05, []),
+     ("USD", "2026-12-03", 0.051, []), ("USD", "2026-12-03", 0.05, [{"date": "2026-12-03"}])],
+)
+def test_dividend_with_conflicting_evidence_remains_held(currency, reference_date, reference_amount, splits):
+    from alpha_edge.market.reconcile_daily_dividends_v3 import verify_dividend
+
+    with pytest.raises(LakehouseError):
+        verify_dividend(
+            "2026-12-03", "USD", 0.05,
+            [{"date": reference_date, "currency": currency, "unadjustedValue": reference_amount}], splits,
+        )

@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pandas as pd
 
+from alpha_edge.market import reconcile_daily_dividends_v3 as dividends
 from alpha_edge.market.build_silver_adjusted_v3 import OHLC, calculate_candidate_returns
 from alpha_edge.market.ingest_bronze_incremental import REVISION_FIELDS
 from alpha_edge.market.lakehouse_v3.storage import (
@@ -25,7 +26,9 @@ from alpha_edge.market.yahoo_ticker_transitions import for_record
 RETAINED_HISTORY_FIELDS = ("adj_close", "volume")
 
 
-def append_unchanged(prior, prior_calendar, bars, calendar, findings, *, retained_history_changes=None):
+def append_unchanged(
+    prior, prior_calendar, bars, calendar, findings, *, retained_history_changes=None, reconcile_cash=None
+):
     """Carry forward accepted rows; stop if older evidence or the action basis changed."""
     prior = prior.set_index("session_date").sort_index()
     bars = bars.set_index("session_date").sort_index()
@@ -65,7 +68,9 @@ def append_unchanged(prior, prior_calendar, bars, calendar, findings, *, retaine
     if suffix.empty:
         return prior.reset_index(), existing_calendar.reset_index()
     actions = suffix[["dividends", "stock_splits"]].apply(pd.to_numeric, errors="raise")
-    if actions.isna().any().any() or actions.ne(0).any().any():
+    if actions.isna().any().any() or actions.stock_splits.ne(0).any() or (
+        reconcile_cash is None and actions.dividends.ne(0).any()
+    ):
         raise LakehouseError("New corporate action requires review")
     if not suffix.currency_original.eq(raw_prior.currency_original.iloc[-1]).all():
         raise LakehouseError("New quote currency requires review")
@@ -75,10 +80,16 @@ def append_unchanged(prior, prior_calendar, bars, calendar, findings, *, retaine
     if prior.historical_quarantine.iloc[-1]:
         raise LakehouseError("Cannot automatically extend a quarantined tail")
 
+    cash_dates = actions.index[actions.dividends.ne(0)]
+    if not cash_dates.empty:
+        if not new_calendar.loc[cash_dates, "is_expected_session"].eq(True).all():
+            raise LakehouseError("New dividend falls outside the approved session calendar")
+        reconcile_cash(suffix.loc[cash_dates].assign(dividends=actions.loc[cash_dates, "dividends"]))
+
     for column in (*OHLC, "volume"):
         suffix[f"candidate_{column}"] = pd.to_numeric(suffix[column], errors="raise")
     suffix = suffix.assign(
-        candidate_cash=0.0,
+        candidate_cash=actions.dividends.astype(float),
         candidate_share_multiplier=1.0,
         candidate_spin_reference=0.0,
         candidate_spin_actual=0.0,
@@ -87,7 +98,7 @@ def append_unchanged(prior, prior_calendar, bars, calendar, findings, *, retaine
         candidate_session_calendar_provisional=False,
         candidate_expected_session=new_calendar.is_expected_session.eq(True),
         candidate_origin="bronze",
-        correction_sources="",
+        correction_sources=pd.Series("", index=suffix.index).mask(actions.dividends.ne(0), "eodhd_cash_match"),
         candidate_residual_boundary_review=False,
         candidate_residual_cash_review=False,
         historical_quarantine=False,
@@ -128,6 +139,9 @@ def build(s3, bucket, sessions_ref, audit_ref, workers):
     prior = json.loads(verified_bytes(s3, bucket, audit["plan"]))
     sessions = json.loads(verified_bytes(s3, bucket, sessions_ref))
     prior_assets = {asset["asset_id"]: asset for asset in prior["assets"]}
+    reconcile_dividends = (
+        sessions_ref["sha256"] == dividends.SESSION_SHA256 and audit_ref["sha256"] == dividends.AUDIT_SHA256
+    )
     root = f"{SCOPE}/adjusted/{digest(json_bytes([sessions_ref, audit_ref]))}"
 
     def save(key, frame):
@@ -154,6 +168,11 @@ def build(s3, bucket, sessions_ref, audit_ref, workers):
             return None, {"asset_id": aid, "reason": "Missing audited adjusted history"}
         base, current = prior_assets[aid], asset["outputs"]
         retained_history_changes = {}
+        dividend_evidence = {}
+
+        def reconcile_cash(rows):
+            dividend_evidence.update(dividends.reconcile(s3, bucket, aid, rows))
+
         try:
             frame, cal = append_unchanged(
                 verified_frame(s3, bucket, base["output"]),
@@ -162,6 +181,7 @@ def build(s3, bucket, sessions_ref, audit_ref, workers):
                 verified_frame(s3, bucket, current["calendar"]),
                 verified_frame(s3, bucket, current["findings"]),
                 retained_history_changes=retained_history_changes,
+                reconcile_cash=reconcile_cash if reconcile_dividends else None,
             )
         except LakehouseError as exc:
             return None, {"asset_id": aid, "reason": str(exc)}
@@ -178,6 +198,8 @@ def build(s3, bucket, sessions_ref, audit_ref, workers):
                 "revised_bars": current["bars"],
                 "fields": retained_history_changes,
             }
+        if dividend_evidence:
+            result["reconciled_cash_dividends"] = dividend_evidence
         put_json(s3, bucket, f"{key}/manifest.json", result)
         return result, None
 
@@ -200,6 +222,7 @@ def build(s3, bucket, sessions_ref, audit_ref, workers):
             "state": "review_required",
             "prepared": len(adjusted),
             "held": len(reviews),
+            "reconciled_dividend_assets": sum("reconciled_cash_dividends" in row for row in adjusted),
             "retained_audited_history_assets": sum("retained_audited_history" in row for row in adjusted),
             "receipt": ref,
             "first_reviews": reviews[:10],

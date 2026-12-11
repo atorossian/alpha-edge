@@ -32,6 +32,22 @@ ROUNDING_APPROVALS = {
 
 # Issuer notices confirm these specific dates and gross cash amounts.
 ISSUER_DIVIDENDS = {
+    # The issuer schedules show the last cum-rights date; use the next B3 session.
+    "EQH54cf1170ade20279": (
+        "2026-12-01",
+        "BRL",
+        0.018182,
+        0.018182,
+        "https://filemanager-cdn.mziq.com/published/42787847-4cf6-4461-94a5-40ed237dca33/"
+        "517a3c1f-6a69-432c-9ee1-da5087d2d33b_aviso_aos_acionistas.pdf",
+    ),
+    "EQH92a0bb21dc19e7af": (
+        "2026-12-02",
+        "BRL",
+        0.018975,
+        0.018974809,
+        "https://www.bradescori.com.br/informacoes-ao-mercado/remuneracao-aos-acionistas/",
+    ),
     "EQH086d1e7448a63c24": (
         "2026-12-04",
         "BRL",

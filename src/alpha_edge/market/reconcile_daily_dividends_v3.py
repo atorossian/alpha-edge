@@ -30,6 +30,59 @@ ROUNDING_APPROVALS = {
 }
 
 
+# Issuer notices confirm these specific dates and gross cash amounts.
+ISSUER_DIVIDENDS = {
+    "EQH086d1e7448a63c24": (
+        "2026-12-04",
+        "BRL",
+        0.320507,
+        0.32050693833,
+        "https://investidor10.com.br/acoes/link_comunicado/FLRY3/53787/",
+    ),
+    "EQH926091baee872a6c": (
+        "2026-12-04",
+        "BRL",
+        0.23,
+        0.23,
+        "https://investidor10.com.br/acoes/link_comunicado/EQTL3/53775/",
+    ),
+    "EQH1d48ae7ee84ffcf9": (
+        "2026-11-24",
+        "BRL",
+        1.0,
+        1.0,
+        "https://investidor10.com.br/acoes/link_comunicado/UGPA3/52468/",
+    ),
+    "EQH6f20baf2d873895c": (
+        "2026-11-17",
+        "BRL",
+        1.056108,
+        1.05610815696,
+        "https://ri.taesa.com.br/wp-content/uploads/2018/11/2026.11.11-Aviso-Acionistas-Pagamento-de-dividendos.pdf",
+    ),
+    "EQH3ed12a76f622ff34": (
+        "2026-11-17",
+        "USD",
+        0.703,
+        0.703,
+        "https://ir.brighthorizonenergy.com/stock-information/dividends-stock-splits",
+    ),
+}
+
+
+def reconcile_issuer(asset_id, action_rows):
+    day, currency, yahoo_cash, cash, url = ISSUER_DIVIDENDS[asset_id]
+    if action_rows.index.tolist() != [day]:
+        raise LakehouseError("Appended action does not match the reviewed issuer ex-date")
+    row = action_rows.loc[day]
+    if row.currency_original != currency or float(row.dividends) != yahoo_cash:
+        raise LakehouseError("Appended action does not match the reviewed issuer cash evidence")
+    return {
+        "issuer_notice": url,
+        "events": [{"session_date": day, "currency": currency, "cash": cash, "yahoo_cash": yahoo_cash}],
+    }
+
+
 def verify_dividend(day, currency, amount, dividends, splits, *, asset_id=None):
     same_date = [row for row in dividends if row["date"] == day]
     if len(same_date) != 1:

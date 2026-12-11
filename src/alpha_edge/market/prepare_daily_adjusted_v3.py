@@ -3,6 +3,7 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
 
+import numpy as np
 import pandas as pd
 
 from alpha_edge.market import reconcile_daily_dividends_v3 as dividends
@@ -24,10 +25,23 @@ from alpha_edge.market.yahoo_ticker_transitions import for_record
 
 
 RETAINED_HISTORY_FIELDS = ("adj_close", "volume")
+SNDK = "EQH154134d17c0b8987"
+SNDK_SPLIT_DATE = "2026-11-20"
+SNDK_SPLIT_FACTOR = 8
+EMBJ = "EQH33cf880a869687fe"
+EMBJ_INCOMPLETE_SESSION = "2026-11-16"
 
 
 def append_unchanged(
-    prior, prior_calendar, bars, calendar, findings, *, retained_history_changes=None, reconcile_cash=None
+    prior,
+    prior_calendar,
+    bars,
+    calendar,
+    findings,
+    *,
+    retained_history_changes=None,
+    reconcile_cash=None,
+    reviewed_asset=None,
 ):
     """Carry forward accepted rows; stop if older evidence or the action basis changed."""
     prior = prior.set_index("session_date").sort_index()
@@ -39,15 +53,53 @@ def append_unchanged(
         prior = prior.loc[prior.index < transition.effective]
         if prior.empty:
             raise LakehouseError("Missing audited history before the quote-basis transition")
+    if reviewed_asset == "EQH3ed12a76f622ff34":
+        day = dividends.ISSUER_DIVIDENDS[reviewed_asset][0]
+        if prior.index.max() == day and day in bars.index:
+            unchanged = [field for field in REVISION_FIELDS if field not in ("adj_close", "dividends", "volume")]
+            try:
+                pd.testing.assert_frame_equal(
+                    prior.loc[[day], unchanged], bars.loc[[day], unchanged], check_dtype=False, check_exact=True
+                )
+            except AssertionError as exc:
+                raise LakehouseError("HZN ex-date has changes beyond the reviewed dividend") from exc
+            if prior.loc[day, "dividends"] != 0 or prior.loc[day, "candidate_cash"] != 0:
+                raise LakehouseError("HZN audited ex-date already contains cash")
+            prior = prior.loc[prior.index < day]
     boundary = prior.index.max()
     raw_prior = prior.loc[prior.candidate_origin.ne("manual_observation")]
-    prefix = bars.loc[bars.index <= boundary]
+    prefix = bars.loc[bars.index <= boundary].copy()
     fields = [*REVISION_FIELDS, "provider_symbol", "asset_id"]
     comparison = raw_prior[fields].copy()
     if transition is not None and not transition.hold_return:
         # The prior snapshot may have attributed the same bars to the retired ticker.
         relabeled = (comparison.index >= transition.effective) & comparison.provider_symbol.eq(transition.predecessor)
         comparison.loc[relabeled, "provider_symbol"] = transition.successor
+    split_reconciled = reviewed_asset == SNDK
+    if split_reconciled:
+        if boundary >= SNDK_SPLIT_DATE or prefix.empty or not comparison.index.equals(prefix.index):
+            raise LakehouseError("SNDK overlap does not span the reviewed pre-split history")
+        price_fields = list(OHLC)
+        revised = comparison[price_fields].ne(prefix[price_fields]).any(axis=1)
+        if not revised.iloc[-1] or (~revised & revised.cummax()).any():
+            raise LakehouseError("SNDK revised share basis is not a continuous overlap through the anchor")
+        expected_prices = comparison.loc[revised, price_fields] / SNDK_SPLIT_FACTOR
+        if not np.allclose(expected_prices, prefix.loc[revised, price_fields], rtol=2e-7, atol=1e-8):
+            raise LakehouseError("SNDK overlap prices do not reconcile to the confirmed split factor")
+        if not prefix.loc[revised, "volume"].eq(comparison.loc[revised, "volume"] * SNDK_SPLIT_FACTOR).all():
+            raise LakehouseError("SNDK overlap volume does not reconcile to the confirmed split factor")
+        comparison.loc[revised, price_fields] = prefix.loc[revised, price_fields]
+
+    if reviewed_asset == EMBJ and EMBJ_INCOMPLETE_SESSION in prefix.index:
+        day = EMBJ_INCOMPLETE_SESSION
+        incomplete_fields = ["open", "high", "low"]
+        if prefix.loc[day, incomplete_fields].isna().all() and prefix.loc[day, "volume"] == 0:
+            kept = comparison.loc[day, incomplete_fields]
+            if kept.notna().all() and (kept > 0).all() and comparison.loc[day, "volume"] > 0:
+                prefix.loc[day, incomplete_fields] = kept
+                if retained_history_changes is not None:
+                    retained_history_changes.update({field: [day] for field in incomplete_fields})
+
     try:
         strict_fields = [field for field in fields if field not in RETAINED_HISTORY_FIELDS]
         pd.testing.assert_frame_equal(
@@ -68,6 +120,14 @@ def append_unchanged(
     if suffix.empty:
         return prior.reset_index(), existing_calendar.reset_index()
     actions = suffix[["dividends", "stock_splits"]].apply(pd.to_numeric, errors="raise")
+    if split_reconciled:
+        if SNDK_SPLIT_DATE not in actions.index or actions.loc[SNDK_SPLIT_DATE, "stock_splits"] != SNDK_SPLIT_FACTOR:
+            raise LakehouseError("SNDK split row does not match the confirmed effective session and ratio")
+        actions.loc[SNDK_SPLIT_DATE, "stock_splits"] = 0
+        price_fields = [f"candidate_{field}" for field in OHLC]
+        price_fields += ["candidate_cash", "candidate_spin_actual", "candidate_spin_reference"]
+        prior[price_fields] = prior[price_fields] / SNDK_SPLIT_FACTOR
+        prior["candidate_volume"] = prior.candidate_volume * SNDK_SPLIT_FACTOR
     if (
         actions.isna().any().any()
         or actions.stock_splits.ne(0).any()
@@ -103,7 +163,7 @@ def append_unchanged(
         candidate_session_calendar_provisional=False,
         candidate_expected_session=new_calendar.is_expected_session.eq(True),
         candidate_origin="bronze",
-        correction_sources=pd.Series("", index=suffix.index).mask(actions.dividends.ne(0), "eodhd_cash_match"),
+        correction_sources=pd.Series("", index=suffix.index).mask(actions.dividends.ne(0), "reconciled_cash_dividend"),
         candidate_residual_boundary_review=False,
         candidate_residual_cash_review=False,
         historical_quarantine=False,
@@ -176,7 +236,10 @@ def build(s3, bucket, sessions_ref, audit_ref, workers):
         dividend_evidence = {}
 
         def reconcile_cash(rows):
-            dividend_evidence.update(dividends.reconcile(s3, bucket, aid, rows))
+            if aid in dividends.ISSUER_DIVIDENDS:
+                dividend_evidence.update(dividends.reconcile_issuer(aid, rows))
+            else:
+                dividend_evidence.update(dividends.reconcile(s3, bucket, aid, rows))
             return {event["session_date"]: event["cash"] for event in dividend_evidence["events"]}
 
         try:
@@ -188,6 +251,7 @@ def build(s3, bucket, sessions_ref, audit_ref, workers):
                 verified_frame(s3, bucket, current["findings"]),
                 retained_history_changes=retained_history_changes,
                 reconcile_cash=reconcile_cash if reconcile_dividends else None,
+                reviewed_asset=aid if reconcile_dividends else None,
             )
         except LakehouseError as exc:
             return None, {"asset_id": aid, "reason": str(exc)}
@@ -203,6 +267,14 @@ def build(s3, bucket, sessions_ref, audit_ref, workers):
                 "baseline": base["output"],
                 "revised_bars": current["bars"],
                 "fields": retained_history_changes,
+            }
+        if reconcile_dividends and aid == SNDK:
+            result["reconciled_share_basis"] = {
+                "effective_session": SNDK_SPLIT_DATE,
+                "ratio": SNDK_SPLIT_FACTOR,
+                "issuer_filing": "https://www.sec.gov/Archives/edgar/data/2023554/000162828026075127/sndk-20261119.htm",
+                "baseline": base["output"],
+                "current": current["bars"],
             }
         if dividend_evidence:
             result["reconciled_cash_dividends"] = dividend_evidence

@@ -233,3 +233,31 @@ def test_append_uses_reconciled_cash_without_altering_source_dividend(append_cas
     assert out.dividends.iloc[-1] == 0.493
     assert out.candidate_cash.iloc[-1] == 0.4925
     assert out.candidate_total_return.iloc[-1] == pytest.approx((1.2 + 0.4925) / 1.1 - 1)
+
+
+def test_sndk_normalizes_the_audited_price_basis_once(append_case):
+    prior, prior_cal, bars, cal, findings = append_case
+    days = ["2026-11-18", "2026-11-19", "2026-11-20"]
+    for frame in (prior, prior_cal, bars, cal):
+        frame["session_date"] = days[: len(frame)]
+    bars.loc[1, list(adjusted.OHLC)] /= 8
+    bars.loc[1, "volume"] *= 8
+    bars.loc[2, list(adjusted.OHLC)] /= 8
+    bars.loc[2, "stock_splits"] = 8
+    out, _ = adjusted.append_unchanged(*append_case, reviewed_asset=adjusted.SNDK)
+    assert out.candidate_close.tolist() == pytest.approx([1 / 8, 1.1 / 8, 1.2 / 8])
+    assert out.candidate_total_return.iloc[-1] == pytest.approx(1.2 / 1.1 - 1)
+    assert out.stock_splits.iloc[-1] == 8
+    assert out.candidate_share_multiplier.iloc[-1] == 1
+    bars.loc[1, "volume"] = 7
+    with pytest.raises(LakehouseError, match="overlap volume"):
+        adjusted.append_unchanged(*append_case, reviewed_asset=adjusted.SNDK)
+
+
+def test_taesa_issuer_amount_is_pinned():
+    aid = "EQH6f20baf2d873895c"
+    rows = pd.DataFrame({"currency_original": ["BRL"], "dividends": [1.056108]}, index=["2026-11-17"])
+    assert adjusted.dividends.reconcile_issuer(aid, rows)["events"][0]["cash"] == 1.05610815696
+    rows.iloc[0, 1] = 1.05
+    with pytest.raises(LakehouseError, match="cash evidence"):
+        adjusted.dividends.reconcile_issuer(aid, rows)

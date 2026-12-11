@@ -68,8 +68,10 @@ def append_unchanged(
     if suffix.empty:
         return prior.reset_index(), existing_calendar.reset_index()
     actions = suffix[["dividends", "stock_splits"]].apply(pd.to_numeric, errors="raise")
-    if actions.isna().any().any() or actions.stock_splits.ne(0).any() or (
-        reconcile_cash is None and actions.dividends.ne(0).any()
+    if (
+        actions.isna().any().any()
+        or actions.stock_splits.ne(0).any()
+        or (reconcile_cash is None and actions.dividends.ne(0).any())
     ):
         raise LakehouseError("New corporate action requires review")
     if not suffix.currency_original.eq(raw_prior.currency_original.iloc[-1]).all():
@@ -80,16 +82,19 @@ def append_unchanged(
     if prior.historical_quarantine.iloc[-1]:
         raise LakehouseError("Cannot automatically extend a quarantined tail")
 
-    cash_dates = actions.index[actions.dividends.ne(0)]
+    cash = actions.dividends.astype(float)
+    cash_dates = cash.index[cash.ne(0)]
     if not cash_dates.empty:
         if not new_calendar.loc[cash_dates, "is_expected_session"].eq(True).all():
             raise LakehouseError("New dividend falls outside the approved session calendar")
-        reconcile_cash(suffix.loc[cash_dates].assign(dividends=actions.loc[cash_dates, "dividends"]))
+        evidence = reconcile_cash(suffix.loc[cash_dates].assign(dividends=cash.loc[cash_dates]))
+        if evidence is not None:
+            cash.loc[cash_dates] = [evidence[day] for day in cash_dates]
 
     for column in (*OHLC, "volume"):
         suffix[f"candidate_{column}"] = pd.to_numeric(suffix[column], errors="raise")
     suffix = suffix.assign(
-        candidate_cash=actions.dividends.astype(float),
+        candidate_cash=cash,
         candidate_share_multiplier=1.0,
         candidate_spin_reference=0.0,
         candidate_spin_actual=0.0,
@@ -172,6 +177,7 @@ def build(s3, bucket, sessions_ref, audit_ref, workers):
 
         def reconcile_cash(rows):
             dividend_evidence.update(dividends.reconcile(s3, bucket, aid, rows))
+            return {event["session_date"]: event["cash"] for event in dividend_evidence["events"]}
 
         try:
             frame, cal = append_unchanged(

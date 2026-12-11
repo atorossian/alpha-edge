@@ -210,3 +210,26 @@ def test_reconcile_accepts_pinned_milan_endpoint(monkeypatch):
     manifest["provenance"]["api_base"] = "https://eodhd.com/api"
     with pytest.raises(LakehouseError, match="failed bundle verification"):
         dividends.reconcile(None, "bucket", aid, actions)
+
+
+def test_reviewed_rounding_requires_exact_event_and_uses_finer_amount():
+    from alpha_edge.market import reconcile_daily_dividends_v3 as dividends
+
+    assert len(dividends.ROUNDING_APPROVALS) == 13
+    for (aid, day, currency), (yahoo, eodhd) in dividends.ROUNDING_APPROVALS.items():
+        rows = [{"date": day, "currency": currency, "unadjustedValue": float(eodhd)}]
+        finer = max((yahoo, eodhd), key=lambda amount: len(amount.split(".")[1]))
+        assert dividends.verify_dividend(day, currency, float(yahoo), rows, [], asset_id=aid) == float(finer)
+
+    day = "2026-11-24"
+    rows = [{"date": day, "currency": "USD", "unadjustedValue": 0.4925}]
+    with pytest.raises(LakehouseError, match="cash amount differs"):
+        dividends.verify_dividend(day, "USD", 0.493, rows, [], asset_id="unreviewed")
+
+
+def test_append_uses_reconciled_cash_without_altering_source_dividend(append_case):
+    append_case[2].loc[2, "dividends"] = 0.493
+    out, _ = adjusted.append_unchanged(*append_case, reconcile_cash=lambda rows: {rows.index[0]: 0.4925})
+    assert out.dividends.iloc[-1] == 0.493
+    assert out.candidate_cash.iloc[-1] == 0.4925
+    assert out.candidate_total_return.iloc[-1] == pytest.approx((1.2 + 0.4925) / 1.1 - 1)

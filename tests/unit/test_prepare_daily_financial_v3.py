@@ -250,7 +250,15 @@ def test_sndk_normalizes_the_audited_price_basis_once(append_case):
     assert out.stock_splits.iloc[-1] == 8
     assert out.candidate_share_multiplier.iloc[-1] == 1
     bars.loc[1, "volume"] = 7
-    with pytest.raises(LakehouseError, match="overlap volume"):
+    changes = {}
+    out, _ = adjusted.append_unchanged(
+        *append_case, reviewed_asset=adjusted.SNDK, retained_history_changes=changes
+    )
+    assert out.candidate_volume.tolist() == [8, 8, 1]
+    assert bars.loc[1, "volume"] == 7
+    assert changes["volume"] == ["2026-11-19"]
+    bars.loc[1, "close"] *= 1.01
+    with pytest.raises(LakehouseError, match="overlap prices"):
         adjusted.append_unchanged(*append_case, reviewed_asset=adjusted.SNDK)
 
 

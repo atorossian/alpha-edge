@@ -86,8 +86,8 @@ def append_unchanged(
         expected_prices = comparison.loc[revised, price_fields] / SNDK_SPLIT_FACTOR
         if not np.allclose(expected_prices, prefix.loc[revised, price_fields], rtol=2e-7, atol=1e-8):
             raise LakehouseError("SNDK overlap prices do not reconcile to the confirmed split factor")
-        if not prefix.loc[revised, "volume"].eq(comparison.loc[revised, "volume"] * SNDK_SPLIT_FACTOR).all():
-            raise LakehouseError("SNDK overlap volume does not reconcile to the confirmed split factor")
+        # Price-basis evidence establishes the split. Historical volume comes from the
+        # audited baseline and is rescaled below; vendor volume revisions are retained in Bronze.
         comparison.loc[revised, price_fields] = prefix.loc[revised, price_fields]
 
     if reviewed_asset == EMBJ and EMBJ_INCOMPLETE_SESSION in prefix.index:
@@ -272,6 +272,7 @@ def build(s3, bucket, sessions_ref, audit_ref, workers):
             result["reconciled_share_basis"] = {
                 "effective_session": SNDK_SPLIT_DATE,
                 "ratio": SNDK_SPLIT_FACTOR,
+                "historical_volume": "audited_volume_rescaled_to_post_split_basis",
                 "issuer_filing": "https://www.sec.gov/Archives/edgar/data/2023554/000162828026075127/sndk-20261119.htm",
                 "baseline": base["output"],
                 "current": current["bars"],

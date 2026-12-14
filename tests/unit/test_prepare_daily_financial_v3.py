@@ -269,3 +269,12 @@ def test_taesa_issuer_amount_is_pinned():
     rows.iloc[0, 1] = 1.05
     with pytest.raises(LakehouseError, match="cash evidence"):
         adjusted.dividends.reconcile_issuer(aid, rows)
+
+
+def test_ageas_requires_the_exchange_effective_date():
+    aid = "EQH3afde6da8a38972a"
+    rows = pd.DataFrame({"currency_original": ["EUR"], "dividends": [1.50]}, index=["2026-12-02"])
+    assert adjusted.dividends.reconcile_issuer(aid, rows)["events"][0]["cash"] == 1.50
+    rows.index = ["2026-12-03"]
+    with pytest.raises(LakehouseError, match="issuer ex-date"):
+        adjusted.dividends.reconcile_issuer(aid, rows)

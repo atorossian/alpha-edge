@@ -32,6 +32,14 @@ ROUNDING_APPROVALS = {
 
 # Issuer notices confirm these specific dates and gross cash amounts.
 ISSUER_DIVIDENDS = {
+    # Euronext dividend notice BRX_20261127_00476_EUR; Ageas coupon 21.
+    "EQH3afde6da8a38972a": (
+        "2026-12-02",
+        "EUR",
+        1.50,
+        1.50,
+        "https://live.euronext.com/en/product/equities/BE0974264930-XBRU",
+    ),
     # The issuer schedules show the last cum-rights date; use the next B3 session.
     "EQH54cf1170ade20279": (
         "2026-12-01",

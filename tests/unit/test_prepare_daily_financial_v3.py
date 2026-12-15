@@ -326,3 +326,27 @@ def test_embj_restarts_returns_after_the_quarantined_split(append_case):
     assert pd.isna(out.loc[2, "candidate_total_return"])
     with pytest.raises(LakehouseError, match="quarantined tail"):
         adjusted.append_unchanged(*append_case)
+
+
+def test_pinfra_uses_declared_usd_cash_and_published_mxn_rate():
+    rows = pd.DataFrame({"currency_original": ["MXN"], "dividends": [2.6483943]}, index=["2026-11-17"])
+    event = adjusted.dividends.reconcile_issuer(adjusted.dividends.PINFRA, rows)["events"][0]
+    assert event["cash"] == pytest.approx(0.13345369825 * 18.5525)
+    assert event["conversion"]["declared_currency"] == "USD"
+    rows.loc["2026-11-17", "dividends"] = 2.50
+    with pytest.raises(LakehouseError, match="reviewed issuer cash evidence"):
+        adjusted.dividends.reconcile_issuer(adjusted.dividends.PINFRA, rows)
+
+
+def test_gmexico_stock_dividend_is_applied_once(append_case):
+    prior, prior_cal, bars, cal, _ = append_case
+    days = ["2026-11-18", "2026-11-19", "2026-11-20"]
+    for frame in (prior, prior_cal, bars, cal):
+        frame["session_date"] = days[: len(frame)]
+    ratio = 195 / 194
+    bars.loc[1:, list(adjusted.OHLC)] /= ratio
+    bars.loc[2, "stock_splits"] = ratio
+    out, _ = adjusted.append_unchanged(*append_case, reviewed_asset=adjusted.GMEXICO)
+    assert out.candidate_close.tolist() == pytest.approx([1 / ratio, 1.1 / ratio, 1.2 / ratio])
+    assert out.candidate_total_return.iloc[-1] == pytest.approx(1.2 / 1.1 - 1)
+    assert out.candidate_share_multiplier.iloc[-1] == 1

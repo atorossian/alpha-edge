@@ -31,7 +31,19 @@ ROUNDING_APPROVALS = {
 
 
 # Issuer notices confirm these specific dates and gross cash amounts.
+PINFRA = "EQH17a6f8f4d5415880"
+PINFRA_DECLARED_USD = Decimal("0.13345369825")
+PINFRA_MXN_PER_USD = Decimal("18.5525")
+PINFRA_FX_NOTICE = "https://sidof.segob.gob.mx/notas/getNewsletter/17-11-2026/Matutina/330845#page=110"
+
 ISSUER_DIVIDENDS = {
+    PINFRA: (
+        "2026-11-17",
+        "MXN",
+        2.6483943,
+        float(PINFRA_DECLARED_USD * PINFRA_MXN_PER_USD),
+        "https://www.bmv.com.mx/docs-pub/derechos/derechos_1602304_1.pdf",
+    ),
     # Euronext dividend notice BRX_20261127_00476_EUR; Ageas coupon 21.
     "EQH3afde6da8a38972a": (
         "2026-12-02",
@@ -101,10 +113,16 @@ def reconcile_issuer(asset_id, action_rows):
     row = action_rows.loc[day]
     if row.currency_original != currency or float(row.dividends) != yahoo_cash:
         raise LakehouseError("Appended action does not match the reviewed issuer cash evidence")
-    return {
-        "issuer_notice": url,
-        "events": [{"session_date": day, "currency": currency, "cash": cash, "yahoo_cash": yahoo_cash}],
-    }
+    event = {"session_date": day, "currency": currency, "cash": cash, "yahoo_cash": yahoo_cash}
+    if asset_id == PINFRA:
+        event["conversion"] = {
+            "declared_currency": "USD",
+            "declared_cash": str(PINFRA_DECLARED_USD),
+            "mxn_per_usd": str(PINFRA_MXN_PER_USD),
+            "published_session": day,
+            "publication": PINFRA_FX_NOTICE,
+        }
+    return {"issuer_notice": url, "events": [event]}
 
 
 def verify_dividend(day, currency, amount, dividends, splits, *, asset_id=None):

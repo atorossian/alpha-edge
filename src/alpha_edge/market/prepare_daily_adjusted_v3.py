@@ -27,6 +27,16 @@ RETAINED_HISTORY_FIELDS = ("adj_close", "volume")
 SNDK = "EQH154134d17c0b8987"
 SNDK_SPLIT_DATE = "2026-11-20"
 SNDK_SPLIT_FACTOR = 8
+GMEXICO = "EQH81614261476da589"
+CASK = "EQH04fee7d605d3a75a"
+SHARE_BASIS = {
+    SNDK: (
+        SNDK_SPLIT_DATE,
+        SNDK_SPLIT_FACTOR,
+        "https://www.sec.gov/Archives/edgar/data/2023554/000162828026075127/sndk-20261119.htm",
+    ),
+    GMEXICO: ("2026-11-20", 195 / 194, "https://www.bmv.com.mx/docs-pub/derechos/derechos_1601364_1.pdf"),
+}
 EMBJ = "EQH33cf880a869687fe"
 EMBJ_INCOMPLETE_SESSION = "2026-11-16"
 SBSP3 = "EQH311320639586344c"
@@ -126,20 +136,35 @@ def append_unchanged(
         # The prior snapshot may have attributed the same bars to the retired ticker.
         relabeled = (comparison.index >= transition.effective) & comparison.provider_symbol.eq(transition.predecessor)
         comparison.loc[relabeled, "provider_symbol"] = transition.successor
-    split_reconciled = reviewed_asset == SNDK
-    if split_reconciled:
-        if boundary >= SNDK_SPLIT_DATE or prefix.empty or not comparison.index.equals(prefix.index):
-            raise LakehouseError("SNDK overlap does not span the reviewed pre-split history")
+    share_basis = SHARE_BASIS.get(reviewed_asset)
+    if share_basis:
+        split_date, split_factor, _ = share_basis
+        symbol = bars.provider_symbol.iloc[-1]
+        if boundary >= split_date or prefix.empty or not comparison.index.equals(prefix.index):
+            raise LakehouseError(f"{symbol} overlap does not span the reviewed pre-split history")
         price_fields = list(OHLC)
         revised = comparison[price_fields].ne(prefix[price_fields]).any(axis=1)
         if not revised.iloc[-1] or (~revised & revised.cummax()).any():
-            raise LakehouseError("SNDK revised share basis is not a continuous overlap through the anchor")
-        expected_prices = comparison.loc[revised, price_fields] / SNDK_SPLIT_FACTOR
+            raise LakehouseError(f"{symbol} revised share basis is not a continuous overlap through the anchor")
+        expected_prices = comparison.loc[revised, price_fields] / split_factor
         if not np.allclose(expected_prices, prefix.loc[revised, price_fields], rtol=2e-7, atol=1e-8):
-            raise LakehouseError("SNDK overlap prices do not reconcile to the confirmed split factor")
+            raise LakehouseError(f"{symbol} overlap prices do not reconcile to the confirmed split factor")
         # Price-basis evidence establishes the split. Historical volume comes from the
         # audited baseline and is rescaled below; vendor volume revisions are retained in Bronze.
         comparison.loc[revised, price_fields] = prefix.loc[revised, price_fields]
+
+    if reviewed_asset == CASK and comparison.index.equals(prefix.index):
+        # The pinned replay backfilled Yahoo metadata and revised historical bars.
+        # Keep the audited adjustment and its inputs, including the unchanged anchor close.
+        reviewed_days = prefix.index[(prefix.index >= "2026-11-02") & (prefix.index <= "2026-11-13")]
+        if boundary == "2026-11-13" and comparison.at[boundary, "close"] == prefix.at[boundary, "close"]:
+            for field in (*OHLC, "source_timestamp", "source_timezone"):
+                old, new = comparison.loc[reviewed_days, field], prefix.loc[reviewed_days, field]
+                changed = ~(old.eq(new).fillna(False) | (old.isna() & new.isna()))
+                if changed.any():
+                    prefix.loc[reviewed_days, field] = old
+                    if retained_history_changes is not None:
+                        retained_history_changes[field] = changed.index[changed].tolist()
 
     if reviewed_asset == EMBJ and EMBJ_INCOMPLETE_SESSION in prefix.index:
         day = EMBJ_INCOMPLETE_SESSION
@@ -180,14 +205,14 @@ def append_unchanged(
     if suffix.empty:
         return prior.reset_index(), existing_calendar.reset_index()
     actions = suffix[["dividends", "stock_splits"]].apply(pd.to_numeric, errors="raise")
-    if split_reconciled:
-        if SNDK_SPLIT_DATE not in actions.index or actions.loc[SNDK_SPLIT_DATE, "stock_splits"] != SNDK_SPLIT_FACTOR:
-            raise LakehouseError("SNDK split row does not match the confirmed effective session and ratio")
-        actions.loc[SNDK_SPLIT_DATE, "stock_splits"] = 0
+    if share_basis:
+        if split_date not in actions.index or actions.loc[split_date, "stock_splits"] != split_factor:
+            raise LakehouseError(f"{symbol} split row does not match the confirmed effective session and ratio")
+        actions.loc[split_date, "stock_splits"] = 0
         price_fields = [f"candidate_{field}" for field in OHLC]
         price_fields += ["candidate_cash", "candidate_spin_actual", "candidate_spin_reference"]
-        prior[price_fields] = prior[price_fields] / SNDK_SPLIT_FACTOR
-        prior["candidate_volume"] = prior.candidate_volume * SNDK_SPLIT_FACTOR
+        prior[price_fields] = prior[price_fields] / split_factor
+        prior["candidate_volume"] = prior.candidate_volume * split_factor
     if (
         actions.isna().any().any()
         or actions.stock_splits.ne(0).any()
@@ -329,12 +354,13 @@ def build(s3, bucket, sessions_ref, audit_ref, workers):
                 "revised_bars": current["bars"],
                 "fields": retained_history_changes,
             }
-        if reconcile_dividends and aid == SNDK:
+        if reconcile_dividends and aid in SHARE_BASIS:
+            split_date, split_factor, issuer_filing = SHARE_BASIS[aid]
             result["reconciled_share_basis"] = {
-                "effective_session": SNDK_SPLIT_DATE,
-                "ratio": SNDK_SPLIT_FACTOR,
+                "effective_session": split_date,
+                "ratio": split_factor,
                 "historical_volume": "audited_volume_rescaled_to_post_split_basis",
-                "issuer_filing": "https://www.sec.gov/Archives/edgar/data/2023554/000162828026075127/sndk-20261119.htm",
+                "issuer_filing": issuer_filing,
                 "baseline": base["output"],
                 "current": current["bars"],
             }

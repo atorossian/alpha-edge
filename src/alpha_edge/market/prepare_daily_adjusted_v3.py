@@ -29,6 +29,8 @@ SNDK_SPLIT_DATE = "2026-11-20"
 SNDK_SPLIT_FACTOR = 8
 EMBJ = "EQH33cf880a869687fe"
 EMBJ_INCOMPLETE_SESSION = "2026-11-16"
+SBSP3 = "EQH311320639586344c"
+SBSP3_DIVIDEND_SESSION = "2026-11-11"
 USDMXN = "EQHfe3deccbdb24afee"
 
 
@@ -149,6 +151,15 @@ def append_unchanged(
                 if retained_history_changes is not None:
                     retained_history_changes.update({field: [day] for field in incomplete_fields})
 
+    if reviewed_asset == SBSP3:
+        day = SBSP3_DIVIDEND_SESSION
+        # The pinned replay revised one previously audited cash observation.
+        if day in comparison.index and day in prefix.index:
+            if comparison.at[day, "dividends"] == 0.749866 and prefix.at[day, "dividends"] == 0.749856:
+                prefix.at[day, "dividends"] = comparison.at[day, "dividends"]
+                if retained_history_changes is not None:
+                    retained_history_changes["dividends"] = [day]
+
     try:
         strict_fields = [field for field in fields if field not in RETAINED_HISTORY_FIELDS]
         pd.testing.assert_frame_equal(
@@ -188,7 +199,14 @@ def append_unchanged(
     new_calendar = calendar.loc[suffix.index]
     if new_calendar.calendar_exception_review.eq(True).any():
         raise LakehouseError("New calendar exception requires review")
-    if prior.historical_quarantine.iloc[-1]:
+    restart_after_quarantine = (
+        prior.historical_quarantine.iloc[-1]
+        and reviewed_asset == EMBJ
+        and boundary == EMBJ_INCOMPLETE_SESSION
+        and prefix.at[boundary, "stock_splits"] == 4.0
+        and pd.isna(prefix.at[boundary, "close"])
+    )
+    if prior.historical_quarantine.iloc[-1] and not restart_after_quarantine:
         raise LakehouseError("Cannot automatically extend a quarantined tail")
 
     cash = actions.dividends.astype(float)
@@ -205,6 +223,12 @@ def append_unchanged(
         boundary_rows = suffix.index[(suffix.index >= transition.effective) & suffix.candidate_expected_session]
         if not boundary_rows.empty:
             suffix.loc[boundary_rows[0], "candidate_residual_boundary_review"] = True
+    if restart_after_quarantine:
+        expected_suffix = suffix.index[suffix.candidate_expected_session]
+        if expected_suffix.empty:
+            raise LakehouseError("EMBJ has no expected session after the quarantined split")
+        suffix.loc[expected_suffix[0], "candidate_residual_boundary_review"] = True
+        suffix.loc[expected_suffix[0], "correction_sources"] = "restart_after_quarantined_split"
     frame = pd.concat([prior, suffix], sort=False)
     frame["session_date"] = frame.index
     cal = pd.concat([existing_calendar, new_calendar])

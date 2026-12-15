@@ -292,3 +292,37 @@ def test_initialize_usdmxn_preserves_quote_basis_and_does_not_bridge_missing_ses
         adjusted.initialize_usdmxn(bars.iloc[[0, 2]], calendar, findings)
     with pytest.raises(LakehouseError, match="corporate-action"):
         adjusted.initialize_usdmxn(bars.assign(dividends=1.0), calendar, findings)
+
+
+def test_sbsp3_keeps_the_audited_dividend_for_the_exact_revision(append_case):
+    prior, prior_cal, bars, cal, _ = append_case
+    day = adjusted.SBSP3_DIVIDEND_SESSION
+    for frame in (prior, prior_cal, bars, cal):
+        frame.loc[0, "session_date"] = day
+    prior.loc[0, "dividends"] = 0.749866
+    bars.loc[0, "dividends"] = 0.749856
+    changes = {}
+    out, _ = adjusted.append_unchanged(
+        *append_case, reviewed_asset=adjusted.SBSP3, retained_history_changes=changes
+    )
+    assert out.loc[0, "dividends"] == 0.749866
+    assert changes == {"dividends": [day]}
+    bars.loc[0, "dividends"] = 0.74
+    with pytest.raises(LakehouseError, match="Historical Bronze evidence changed"):
+        adjusted.append_unchanged(*append_case, reviewed_asset=adjusted.SBSP3)
+
+
+def test_embj_restarts_returns_after_the_quarantined_split(append_case):
+    prior, prior_cal, bars, cal, _ = append_case
+    for frame in (prior, prior_cal, bars, cal):
+        frame.loc[:1, "session_date"] = ["2026-11-13", adjusted.EMBJ_INCOMPLETE_SESSION]
+    prior.loc[1, "historical_quarantine"] = True
+    for frame in (prior, bars):
+        frame.loc[1, "close"] = float("nan")
+        frame.loc[1, "stock_splits"] = 4.0
+    out, _ = adjusted.append_unchanged(*append_case, reviewed_asset=adjusted.EMBJ)
+    assert out.loc[1, "historical_quarantine"]
+    assert out.loc[2, "candidate_residual_boundary_review"]
+    assert pd.isna(out.loc[2, "candidate_total_return"])
+    with pytest.raises(LakehouseError, match="quarantined tail"):
+        adjusted.append_unchanged(*append_case)

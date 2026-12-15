@@ -161,3 +161,5 @@ FB5F6F7AE7CEFFCA,USD-BRL,BRL=X,1,US Dollar Brazilian Real,Yahoo USD/BRL quote sy
 A9CAA1775869EBE9,INBR32,INBR34.SA,1,"Inter & Co, Inc.",Successor BDR began trading 2026-10-19; retain old source history and validate successor coverage before downstream use
 4642989A7E0C8649,AUD-USD,AUDUSD=X,1,AUD/USD,Use Yahoo AUD/USD spot FX; AUD-USD resolves to Aussie Digital USD
 CE6835F6D8F46D1F,USD-MXN,USDMXN=X,1,US Dollar Mexican Peso,Explicit USD/MXN spot quote in Mexican pesos per USD
+85A2E91910049DF1,MGPI,CASK,1,"Sempreon, Inc.",MGPI renamed to CASK effective 2026-11-02; preserve canonical asset ID
+6BCFD18201F9250D,RAIZ4,RAIZ55.SA,1,Raízen S.A.,B3 RAIZ4 to RAIZ55 effective 2026-11-03; verify vendor quote basis independently before joining prices

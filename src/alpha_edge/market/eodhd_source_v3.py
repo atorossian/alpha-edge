@@ -51,7 +51,7 @@ def _validate_symbol(symbol):
     return symbol
 
 
-def load_mapping(s3, bucket, records, version):
+def load_mapping(s3, bucket, records, version, *, exclusions=None):
     if not isinstance(version, str) or not re.fullmatch(r"[a-f0-9]{64}", version):
         raise EodhdSourceError("EODHD requires a pinned mapping registry SHA256")
     document = json.loads(verified_bytes(s3, bucket, {
@@ -68,6 +68,15 @@ def load_mapping(s3, bucket, records, version):
     for record in records:
         entry = by_id.get(record["asset_id"])
         if not entry or entry["yahoo_symbol"] != record["yahoo_ticker"]:
+            if exclusions is not None:
+                exclusions.append(
+                    {
+                        "asset_id": record["asset_id"],
+                        "ticker": record["yahoo_ticker"],
+                        "reason": "missing_mapping" if entry is None else "stale_mapping",
+                    }
+                )
+                continue
             raise EodhdSourceError(f"Missing/stale mapping: {record['asset_id']}")
         symbol = _validate_symbol(entry["eodhd_symbol"])
         mapped = {
@@ -84,12 +93,14 @@ def load_mapping(s3, bucket, records, version):
 
 def verify_bundle(payload, record, end):
     bundle = json.loads(payload)
+    start = record.get("start_inclusive")
     if (bundle.get("schema") != "alpha_edge_eodhd_raw_bundle_v1"
             or bundle.get("asset_id") != record["asset_id"]
             or bundle.get("provider_symbol") != record["provider_symbol"]
             or bundle.get("mapping_version") != record["mapping_version"]
             or bundle.get("api_base", STANDARD_API_BASE) != _api_base(record)
             or bundle.get("end_exclusive") != end
+            or bundle.get("start_inclusive") != start
             or set(bundle["responses"]) != set(ENDPOINTS)):
         raise EodhdSourceError("Invalid bundle identity or endpoints")
     stats = {}
@@ -106,7 +117,7 @@ def verify_bundle(payload, record, end):
             if not isinstance(row, dict) or not FIELDS[endpoint] <= set(row):
                 raise EodhdSourceError(f"Invalid {endpoint} record schema")
             day = date.fromisoformat(row["date"])
-            if day >= date.fromisoformat(end):
+            if day >= date.fromisoformat(end) or (start and day < date.fromisoformat(start)):
                 raise EodhdSourceError("Response outside requested history")
             dates.append(day.isoformat())
         stats[endpoint] = {
@@ -123,9 +134,12 @@ def acquire_eodhd(record, end, token, *, opener=None):
     until = (date.fromisoformat(end) - timedelta(days=1)).isoformat()
     base = _api_base(record)
     symbol_path = quote(_validate_symbol(record["provider_symbol"]), safe="")
+    start = record.get("start_inclusive")
     responses = {}
     for endpoint in ENDPOINTS:
         params = {"api_token": token, "fmt": "json", "to": until}
+        if start is not None:
+            params["from"] = start
         url = f"{base}/{endpoint}/{symbol_path}"
         try:
             if opener is None:
@@ -149,7 +163,7 @@ def acquire_eodhd(record, end, token, *, opener=None):
             raise EodhdSourceError(f"{endpoint}: HTTP {exc.code}") from None
         except Exception:
             raise EodhdSourceError(f"{endpoint}: request or decoding failed") from None
-    payload = json_bytes({
+    bundle = {
         "schema": "alpha_edge_eodhd_raw_bundle_v1",
         "asset_id": record["asset_id"],
         "provider_symbol": record["provider_symbol"],
@@ -157,7 +171,10 @@ def acquire_eodhd(record, end, token, *, opener=None):
         "end_exclusive": end,
         "api_base": base,
         "responses": responses,
-    })
+    }
+    if start is not None:
+        bundle["start_inclusive"] = start
+    payload = json_bytes(bundle)
     try:
         validation = verify_bundle(payload, record, end)
     except Exception:

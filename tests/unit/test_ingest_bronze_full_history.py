@@ -466,8 +466,8 @@ def test_current_universe_acquisition_and_fx_corrections_do_not_change_identity(
     sources = {name: bronze._source_records((root / name).read_bytes(), name) for name in bronze.SOURCE_NAMES}
     universe = {row["ticker"]: row for row in sources["universe.csv"]}
     assert len(sources["universe.csv"]) == 2208
-    assert sum(row["include"] == "1" for row in sources["universe.csv"]) == 2028
-    assert sum(row["include"] == "0" for row in sources["universe.csv"]) == 180
+    assert sum(row["include"] == "1" for row in sources["universe.csv"]) == 2023
+    assert sum(row["include"] == "0" for row in sources["universe.csv"]) == 185
     by_id = {row["asset_id"]: row for row in sources["universe.csv"]}
     assert by_id["EQH0816028bb3741194"]["include"] == "0"
     assert by_id["EQH341782fd07d43832"]["include"] == "1"
@@ -502,6 +502,16 @@ def test_current_universe_acquisition_and_fx_corrections_do_not_change_identity(
         assert manual[ticker]["yahoo_ticker"] == symbol
         assert manual[ticker]["lock_yahoo_ticker"] == "1"
     assert overrides["BKH"]["yahoo_ticker"] == "HZN"
+    historical = {row["target_row_id"] for row in sources["asset_excluded.csv"] if row["reason"] == "historical_only"}
+    for ticker in ("OCI", "TECH", "REC", "AES", "ROKU", "DV"):
+        assert universe[ticker]["include"] == "0"
+        assert universe[ticker]["row_id"] in historical
+    for ticker, asset_id, symbol in (
+        ("MGPI", "EQH04fee7d605d3a75a", "CASK"),
+        ("RAIZ4", "EQH4c059c131886d86a", "RAIZ55.SA"),
+    ):
+        assert universe[ticker]["asset_id"] == asset_id
+        assert universe[ticker]["yahoo_ticker"] == overrides[ticker]["yahoo_ticker"] == symbol
 
 
 def test_provider_revision_preserves_original_bronze_version(s3_with_snapshot):
@@ -591,7 +601,8 @@ def test_provider_revision_preserves_original_bronze_version(s3_with_snapshot):
         assert bars["adj_close"].tolist() == expected_adjusted
 
 
-def test_eodhd_shared_ingest_resume_verify(s3_with_snapshot, monkeypatch):
+@pytest.mark.parametrize("start", [None, "2026-11-09"])
+def test_eodhd_shared_ingest_resume_verify(s3_with_snapshot, monkeypatch, start):
     from alpha_edge.market import eodhd_source_v3 as eodhd
 
     s3, fingerprint = s3_with_snapshot
@@ -610,6 +621,7 @@ def test_eodhd_shared_ingest_resume_verify(s3_with_snapshot, monkeypatch):
 
     def opener(request, timeout):
         endpoint = request.full_url.split("/api/")[1].split("/")[0]
+        assert ("from=2026-11-09" in request.full_url) == (start is not None)
         calls.append(endpoint)
         rows = {
             "eod": [
@@ -635,6 +647,7 @@ def test_eodhd_shared_ingest_resume_verify(s3_with_snapshot, monkeypatch):
         fingerprint=fingerprint,
         run_id="eodhd-test",
         end="2026-11-14",
+        start=start,
         only=["SPY"],
         provider="eodhd",
         mapping_version=version,
@@ -651,6 +664,7 @@ def test_eodhd_shared_ingest_resume_verify(s3_with_snapshot, monkeypatch):
         bronze._read(s3, BUCKET, bronze._target_prefix("eodhd-test", "EQH001", "eodhd") + "/manifest.json")
     )
     blob = bronze._read(s3, BUCKET, manifest["data"]["key"])
+    assert manifest.get("start_inclusive") == start
     assert b"test-token" not in blob
     assert json.loads(blob)["responses"]["splits"]["raw_json"] == '[{"date": "2026-11-10", "split": "2/1"}]'
 

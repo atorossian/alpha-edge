@@ -188,3 +188,44 @@ original universe manifest. Without execute the job is read-only. Repeating an
 identical execute run uses immutable content-addressed objects; no production
 pointer or prior snapshot changes. This is a review overlay, not a canonical
 Silver/Gold publication; integration and independent release review follow.
+
+## Daily snapshot publication
+
+The daily build writes one candidate receipt pinning Silver USD, Gold returns,
+Gold indicators and both full-universe audits. The v3 publisher uses a single
+conditional S3 pointer update to expose all three manifests together. Readers
+should resolve the pointer once per job with `load_active_release` and use the
+returned immutable references for the job's lifetime. Existing consumers require
+explicit integration with this reader.
+
+The publisher currently supports historical valuation within the reviewed asset
+population. It preserves the unverified observation-time status. Point-in-time
+backtest eligibility, including historical universe membership and excluded
+assets, requires its own evidence.
+
+Before live activation, configure the SSM parameter
+`/alpha-edge/market-data/v3-release-review-key-arn` with the ARN of an asymmetric
+RSA KMS signing key. Grant signing only to independent review principals. Give
+the publisher verification and restricted pointer-write access. Keep the daily
+builder and reviewer unable to write the production pointer, and restrict writes
+to the key parameter to deployment administrators.
+
+Use `poetry run python -m alpha_edge.market.publish_daily_v3` with these actions:
+
+- `inspect --key RECEIPT_KEY --sha256 RECEIPT_SHA` verifies the candidate read-only.
+- `approve --profile REVIEWER --key RECEIPT_KEY --sha256 RECEIPT_SHA --execute`
+  signs that exact candidate for historical valuation and returns an approval reference.
+- `activate --profile PUBLISHER --key APPROVAL_KEY --sha256 APPROVAL_SHA --expected-active none`
+  previews first activation. Use the current active approval SHA on subsequent
+  days. Add `--execute` to update the pointer and verify readback.
+- `current` shows the active approval and its verified dataset references.
+- `rollback --profile PUBLISHER --expected-active ACTIVE_APPROVAL_SHA` previews
+  the previous release. Add `--execute` to restore it.
+
+Incremental Bronze resolves provider checkpoints per run. Each daily candidate
+still follows Silver USD, Gold returns, Gold indicators, and both audits. The
+publisher is a metadata operation and does not ingest or rebuild data. A failed
+build or audit leaves readers on the current active snapshot. Downstream
+incremental computation is a separate optimization. A revision can affect
+returns across a boundary and indicators across rolling windows, so any reuse
+must verify the input dependencies and recompute affected segments.

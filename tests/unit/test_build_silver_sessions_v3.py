@@ -429,3 +429,18 @@ def test_effective_exchange_transfer_gap_and_early_close():
     )
     assert candidate["daily_return_eligible"].tolist() == [False, True]
     assert candidate["scheduled_market_close_utc"].iloc[-1].startswith("2026-11-27T18:00")
+
+
+def test_ticker_transition_uses_one_calendar_across_both_symbols():
+    from alpha_edge.market.yahoo_ticker_transitions import TRANSITIONS
+
+    aid = "EQH4c059c131886d86a"
+    transition = TRANSITIONS[aid]
+    frame = raw_frame(("2026-10-29", "2026-11-03"), asset_id=aid, symbol=transition.successor)
+    frame.loc[0, "provider_symbol"] = transition.predecessor
+    result, findings, _ = silver.prepare_session_candidate(
+        frame, asset_id=aid, symbol=transition.successor, calendar_id="BMF", ticker_transition=transition
+    )
+    assert result.provider_symbol.tolist() == [transition.predecessor, transition.successor]
+    assert result.is_expected_session.tolist() == [True, True]
+    assert "2026-10-30" in findings.loc[findings.issue.eq("missing_expected_session"), "session_date"].tolist()

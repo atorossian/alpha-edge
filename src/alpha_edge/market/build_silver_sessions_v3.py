@@ -139,6 +139,8 @@ def prepare_session_candidate(
     end_exclusive: str | None = None,
     calendar_history: list[dict] | None = None,
     txse_policy: dict | None = None,
+    ticker_transition=None,
+    verified_date_only_sha256=None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
     """Preserve every source observation and emit explicit findings.
 
@@ -163,7 +165,16 @@ def prepare_session_candidate(
     }
     if missing := needed - set(bronze):
         raise SilverSessionError(f"Bronze columns missing: {sorted(missing)}")
-    if bronze.empty or not bronze["asset_id"].eq(asset_id).all() or not bronze["provider_symbol"].eq(symbol).all():
+    expected_symbol = symbol
+    if ticker_transition is not None:
+        expected_symbol = pd.Series(symbol, index=bronze.index).where(
+            bronze.session_date.astype(str).ge(ticker_transition.effective), ticker_transition.predecessor
+        )
+    if (
+        bronze.empty
+        or not bronze["asset_id"].eq(asset_id).all()
+        or not bronze["provider_symbol"].eq(expected_symbol).all()
+    ):
         raise SilverSessionError("Empty Bronze input or wrong canonical asset/provider identity")
 
     out = bronze.copy(deep=True).reset_index(drop=True)
@@ -189,7 +200,12 @@ def prepare_session_candidate(
     original = out["session_date"].astype(str)
     dup = original.duplicated(keep=False) & out["exchange_session_date"].notna()
     invalid_date = out["exchange_session_date"].isna()
-    missing_timezone = out["source_timestamp_utc"].isna()
+    date_only = pd.Series(False, index=out.index)
+    if verified_date_only_sha256 is not None and "observation_source_sha256" in out:
+        date_only = out.provider.eq("eodhd") & out.observation_source_sha256.eq(verified_date_only_sha256)
+        date_only &= out["source_timestamp_utc"].isna()
+        out.loc[date_only, "timestamp_semantics"] = "verified_eodhd_daily_session_label"
+    missing_timezone = out["source_timestamp_utc"].isna() & ~date_only
 
     o = pd.to_numeric(out["open"], errors="coerce")
     h = pd.to_numeric(out["high"], errors="coerce")
@@ -263,19 +279,21 @@ def prepare_session_candidate(
         # existing v2 calendar audit, which expects valid unique sessions.
         if not invalid_date.any() and not dup.any():
             try:
+                # The calendar belongs to the validated asset, including across a ticker change.
+                audit_rows = out[["asset_id", "provider_symbol", "session_date"]].assign(provider_symbol=symbol)
                 if calendar_history:
                     dates = out["exchange_session_date"]
                     schedule = effective_schedule(calendar_history, dates.min(), dates.max(), txse_policy or {})
                     flags, gaps = _special_session_audit(
-                        out[["asset_id", "provider_symbol", "session_date"]], calendar_id, schedule.index
+                        audit_rows, calendar_id, schedule.index
                     )
                 elif calendar_id in {"CRYPTO_24_7", "YAHOO_FX_WEEKDAYS"}:
                     flags, gaps = _special_session_audit(
-                        out[["asset_id", "provider_symbol", "session_date"]], calendar_id
+                        audit_rows, calendar_id
                     )
                 else:
                     flags, gaps = audit_asset_sessions(
-                        out[["asset_id", "provider_symbol", "session_date"]],
+                        audit_rows,
                         calendars={symbol: calendar_id},
                     )
             except Exception as exc:

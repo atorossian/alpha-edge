@@ -25,13 +25,13 @@ def test_full_current_universe_exactly_five_files_and_membership():
     validate_registry(doc)
     counts = doc["summary"]
     assert counts["universe_total"] == 2208
-    assert counts["included"] == 2028
-    assert counts["excluded"] == 180
-    assert counts["configured"] + counts["blocked"] == 2028
-    assert len(doc["assets"]) == 2028
-    assert len(doc["excluded"]) == 180
-    assert len({a["asset_id"] for a in doc["assets"]}) == 2028
-    assert len({a["yahoo_ticker"] for a in doc["assets"]}) == 2028
+    assert counts["included"] == 2023
+    assert counts["excluded"] == 185
+    assert counts["configured"] + counts["blocked"] == 2023
+    assert len(doc["assets"]) == 2023
+    assert len(doc["excluded"]) == 185
+    assert len({a["asset_id"] for a in doc["assets"]}) == 2023
+    assert len({a["yahoo_ticker"] for a in doc["assets"]}) == 2023
     assert doc["refresh_tickers"] == ["HYPE-USD"]
     by_ticker = {a["ticker"]: a for a in doc["assets"]}
     assert "ROKU" not in by_ticker
@@ -51,6 +51,11 @@ def test_full_current_universe_exactly_five_files_and_membership():
         "EQH50281759392ec254",
         "EQH0816028bb3741194",
         "EQH5fb6456f97f402d5",
+        "EQH1fae050dc5d46af6",
+        "EQH2d24c00f9e426d12",
+        "EQH480c88d0d1098a77",
+        "EQH50c8a54c20997d87",
+        "EQH7177ab646bb18d31",
     }
     assert by_ticker["USD-MXN"]["yahoo_ticker"] == "USDMXN=X"
     assert not by_ticker["USD-MXN"]["blockers"]

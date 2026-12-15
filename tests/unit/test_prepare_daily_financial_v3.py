@@ -1,8 +1,7 @@
 import pandas as pd
 import pytest
 
-from alpha_edge.market import prepare_daily_adjusted_v3 as adjusted
-from alpha_edge.market import prepare_daily_fx_v3 as fx
+from alpha_edge.market import prepare_daily_adjusted_v3 as adjusted, prepare_daily_fx_v3 as fx
 from alpha_edge.market.lakehouse_v3.storage import LakehouseError
 
 
@@ -251,9 +250,7 @@ def test_sndk_normalizes_the_audited_price_basis_once(append_case):
     assert out.candidate_share_multiplier.iloc[-1] == 1
     bars.loc[1, "volume"] = 7
     changes = {}
-    out, _ = adjusted.append_unchanged(
-        *append_case, reviewed_asset=adjusted.SNDK, retained_history_changes=changes
-    )
+    out, _ = adjusted.append_unchanged(*append_case, reviewed_asset=adjusted.SNDK, retained_history_changes=changes)
     assert out.candidate_volume.tolist() == [8, 8, 1]
     assert bars.loc[1, "volume"] == 7
     assert changes["volume"] == ["2026-11-19"]
@@ -278,3 +275,20 @@ def test_ageas_requires_the_exchange_effective_date():
     rows.index = ["2026-12-03"]
     with pytest.raises(LakehouseError, match="issuer ex-date"):
         adjusted.dividends.reconcile_issuer(aid, rows)
+
+
+def test_initialize_usdmxn_preserves_quote_basis_and_does_not_bridge_missing_sessions(append_case):
+    _, _, bars, calendar, _ = append_case
+    bars = bars.assign(
+        asset_id=adjusted.USDMXN, provider_symbol="USDMXN=X", currency_original="MXN", provider="yahoo_finance"
+    )
+    findings = pd.DataFrame({"session_date": ["2026-12-02"], "issue": ["missing_expected_session"]})
+    frame, _ = adjusted.initialize_usdmxn(bars, calendar, findings.iloc[:0])
+    assert frame.candidate_close.tolist() == bars.close.tolist()
+    assert frame.candidate_total_return.iloc[1] == pytest.approx(0.1)
+    assert not frame.production_eligible.any()
+
+    with pytest.raises(LakehouseError, match="no eligible consecutive quote returns"):
+        adjusted.initialize_usdmxn(bars.iloc[[0, 2]], calendar, findings)
+    with pytest.raises(LakehouseError, match="corporate-action"):
+        adjusted.initialize_usdmxn(bars.assign(dividends=1.0), calendar, findings)

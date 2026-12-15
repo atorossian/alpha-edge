@@ -23,13 +23,62 @@ from alpha_edge.market.lakehouse_v3.storage import (
 from alpha_edge.market.prepare_daily_silver_v3 import SCOPE
 from alpha_edge.market.yahoo_ticker_transitions import for_record
 
-
 RETAINED_HISTORY_FIELDS = ("adj_close", "volume")
 SNDK = "EQH154134d17c0b8987"
 SNDK_SPLIT_DATE = "2026-11-20"
 SNDK_SPLIT_FACTOR = 8
 EMBJ = "EQH33cf880a869687fe"
 EMBJ_INCOMPLETE_SESSION = "2026-11-16"
+USDMXN = "EQHfe3deccbdb24afee"
+
+
+def _candidate_rows(bars, calendar, cash, observed_dividends):
+    for column in (*OHLC, "volume"):
+        bars[f"candidate_{column}"] = pd.to_numeric(bars[column], errors="raise")
+    return bars.assign(
+        candidate_cash=cash,
+        candidate_share_multiplier=1.0,
+        candidate_spin_reference=0.0,
+        candidate_spin_actual=0.0,
+        candidate_provisional=False,
+        candidate_volume_estimated=False,
+        candidate_session_calendar_provisional=False,
+        candidate_expected_session=calendar.is_expected_session.eq(True),
+        candidate_origin="bronze",
+        correction_sources=pd.Series("", index=bars.index).mask(observed_dividends.ne(0), "reconciled_cash_dividend"),
+        candidate_residual_boundary_review=False,
+        candidate_residual_cash_review=False,
+        historical_quarantine=False,
+        production_eligible=False,
+    )
+
+
+def initialize_usdmxn(bars, calendar, findings):
+    """Build the first adjusted quote candidate from the pinned Yahoo replay."""
+    bars = bars.set_index("session_date").sort_index()
+    calendar = calendar.set_index("session_date").sort_index()
+    if (
+        bars.empty
+        or not bars.index.is_unique
+        or not calendar.index.is_unique
+        or not bars.index.isin(calendar.index).all()
+        or not bars.asset_id.eq(USDMXN).fillna(False).all()
+        or not bars.provider_symbol.eq("USDMXN=X").fillna(False).all()
+        or not bars.currency_original.eq("MXN").fillna(False).all()
+        or not bars.provider.eq("yahoo_finance").fillna(False).all()
+    ):
+        raise LakehouseError("USD/MXN baseline identity or calendar coverage could not be verified")
+    actions = bars[["dividends", "stock_splits"]].apply(pd.to_numeric, errors="coerce")
+    if not actions.eq(0).fillna(False).all().all():
+        raise LakehouseError("USD/MXN baseline contains unexpected or missing corporate-action fields")
+    session_rows = calendar.loc[bars.index]
+    frame = _candidate_rows(bars, session_rows, actions.dividends, actions.dividends)
+    expected = frame.candidate_expected_session
+    eligible = session_rows.ohlc_eligible.eq(True) & ~session_rows.calendar_exception_review.eq(True)
+    calculate_candidate_returns(frame, calendar, findings, expected, eligible, residual_decisions=True)
+    if not frame.candidate_total_return.notna().any():
+        raise LakehouseError("USD/MXN baseline has no eligible consecutive quote returns")
+    return frame.reset_index(), calendar.reset_index()
 
 
 def append_unchanged(
@@ -151,24 +200,7 @@ def append_unchanged(
         if evidence is not None:
             cash.loc[cash_dates] = [evidence[day] for day in cash_dates]
 
-    for column in (*OHLC, "volume"):
-        suffix[f"candidate_{column}"] = pd.to_numeric(suffix[column], errors="raise")
-    suffix = suffix.assign(
-        candidate_cash=cash,
-        candidate_share_multiplier=1.0,
-        candidate_spin_reference=0.0,
-        candidate_spin_actual=0.0,
-        candidate_provisional=False,
-        candidate_volume_estimated=False,
-        candidate_session_calendar_provisional=False,
-        candidate_expected_session=new_calendar.is_expected_session.eq(True),
-        candidate_origin="bronze",
-        correction_sources=pd.Series("", index=suffix.index).mask(actions.dividends.ne(0), "reconciled_cash_dividend"),
-        candidate_residual_boundary_review=False,
-        candidate_residual_cash_review=False,
-        historical_quarantine=False,
-        production_eligible=False,
-    )
+    suffix = _candidate_rows(suffix, new_calendar, cash, actions.dividends)
     if transition is not None and transition.hold_return:
         boundary_rows = suffix.index[(suffix.index >= transition.effective) & suffix.candidate_expected_session]
         if not boundary_rows.empty:
@@ -229,9 +261,10 @@ def build(s3, bucket, sessions_ref, audit_ref, workers):
             for name in ("output", "calendar"):
                 verified_bytes(s3, bucket, row[name])
             return row, None
-        if aid not in prior_assets:
+        initialize_baseline = reconcile_dividends and aid == USDMXN and aid not in prior_assets
+        if aid not in prior_assets and not initialize_baseline:
             return None, {"asset_id": aid, "reason": "Missing audited adjusted history"}
-        base, current = prior_assets[aid], asset["outputs"]
+        base, current = prior_assets.get(aid), asset["outputs"]
         retained_history_changes = {}
         dividend_evidence = {}
 
@@ -243,16 +276,18 @@ def build(s3, bucket, sessions_ref, audit_ref, workers):
             return {event["session_date"]: event["cash"] for event in dividend_evidence["events"]}
 
         try:
-            frame, cal = append_unchanged(
-                verified_frame(s3, bucket, base["output"]),
-                verified_frame(s3, bucket, base["calendar"]),
-                verified_frame(s3, bucket, current["bars"]),
-                verified_frame(s3, bucket, current["calendar"]),
-                verified_frame(s3, bucket, current["findings"]),
-                retained_history_changes=retained_history_changes,
-                reconcile_cash=reconcile_cash if reconcile_dividends else None,
-                reviewed_asset=aid if reconcile_dividends else None,
-            )
+            session_frames = [verified_frame(s3, bucket, current[name]) for name in ("bars", "calendar", "findings")]
+            if initialize_baseline:
+                frame, cal = initialize_usdmxn(*session_frames)
+            else:
+                frame, cal = append_unchanged(
+                    verified_frame(s3, bucket, base["output"]),
+                    verified_frame(s3, bucket, base["calendar"]),
+                    *session_frames,
+                    retained_history_changes=retained_history_changes,
+                    reconcile_cash=reconcile_cash if reconcile_dividends else None,
+                    reviewed_asset=aid if reconcile_dividends else None,
+                )
         except LakehouseError as exc:
             return None, {"asset_id": aid, "reason": str(exc)}
         result = {
@@ -262,6 +297,8 @@ def build(s3, bucket, sessions_ref, audit_ref, workers):
             "calendar": save(f"{key}/calendar", cal),
             "candidate_rows": len(frame),
         }
+        if initialize_baseline:
+            result["initialized_fx_baseline"] = {"quote": "MXN per USD", "session_inputs": current}
         if retained_history_changes:
             result["retained_audited_history"] = {
                 "baseline": base["output"],
